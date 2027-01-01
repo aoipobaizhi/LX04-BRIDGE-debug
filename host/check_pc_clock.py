@@ -45,13 +45,13 @@ def check_delivery() -> None:
         host.extra_disks.get.return_value = ["C:"]
         args = dict(force=False, disk="D:", generation=7, revision=4)
         snap = {"cpu": 17, "diskN": "D:", "now": 1}
-        with patch.object(pc_stats, "snapshot", side_effect=lambda _: snap.copy()) as sample, \
+        with patch.object(pc_stats, "snapshot", side_effect=lambda _, *, volumes: snap.copy()) as sample, \
              patch.object(pc_stats, "apply_argus", return_value={"D:": 0}) as argus, \
              patch.object(pc_stats, "drive_rows", return_value=[["D:", 75, 43], ["C:", 98, 55]]) as rows:
             host._push_pc_stats(**args)
-            sample.assert_called_once_with("D:")
+            sample.assert_called_once_with("D:", volumes={})
             assert rows.call_args.args[0] == ["D:", "C:"]
-            send.assert_called_once_with("pc_stats", cpu=17, diskN="D:", diskIo=0,
+            send.assert_called_once_with("pc_stats", cpu=17, diskN="D:", diskIo=0, ioDisk="C:",
                                          disks=[["D:", 0, 43], ["C:", 98, 55]], **clock)
             assert not host._stats_busy
             host._stats_revision += 1
@@ -61,7 +61,7 @@ def check_delivery() -> None:
             host._push_pc_stats(**args)
             sample.assert_called_once()
             host._stats_revision = 4
-            argus.side_effect = lambda _: setattr(host.client, "generation", 8) or {}
+            argus.side_effect = lambda _, *, volumes: setattr(host.client, "generation", 8) or {}
             host._push_pc_stats(**args)
             send.assert_not_called()
             assert not host._stats_busy

@@ -2054,8 +2054,9 @@ class HostApp:
             if self.mirror.running() and not force:
                 return
             sampled = time.monotonic()
-            snap = pc_stats.snapshot(disk or "C:")
-            busy = pc_stats.apply_argus(snap)
+            volumes = {}
+            snap = pc_stats.snapshot(disk or "C:", volumes=volumes)
+            busy = pc_stats.apply_argus(snap, volumes=volumes)
             if not current():
                 return
             payload = {key: value for key, value in snap.items() if value is not None and value != ""}
@@ -2068,6 +2069,11 @@ class HostApp:
                     row[1] = busy[row[0]]
                 if row[0] == primary and row[1] >= 0:
                     snap["diskIo"] = payload["diskIo"] = row[1]
+            # Single-card mode has one row. Never let a hidden volume win.
+            visible = {name: {**volumes.get(name, {}), "diskIo": io}
+                       for name, io, _ in rows}
+            previous = getattr(self, "_footer_disk", "")
+            payload.update(pc_stats.footer_rates(visible, previous, primary))
             if multiple:
                 payload["disks"] = rows
             if not current() or time.monotonic() - sampled >= 12:
@@ -2075,6 +2081,7 @@ class HostApp:
             payload.update(pc_stats.clock_fields())
             payload.update(_plug_fields(getattr(self, "_plug", {})))
             self.client.send_control("pc_stats", **payload)
+            self._footer_disk = payload["ioDisk"]
             source = snap.get("source", "Windows")
             line = source + " · " + pc_stats.format_line(snap)
             def publish():

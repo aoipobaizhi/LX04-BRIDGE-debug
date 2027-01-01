@@ -221,25 +221,30 @@ def clock_fields() -> dict[str, int]:
     }
 
 
-def snapshot(drive: str | None = None) -> dict[str, Any]:
+def snapshot(drive: str | None = None, *, volumes=None) -> dict[str, Any]:
+    """Optionally return per-volume I/O from the same poll, outside the wire payload."""
     global _sampler
     with _lock:
         if _sampler is None:
             _sampler = _Sampler()
-        data = _sampler.sample(drive)
+        data = _sampler.sample(drive, volumes=volumes)
     data.update(clock_fields())
     return data
 
 
-def apply_argus(snap: dict[str, Any]) -> dict[str, float]:
+def apply_argus(snap: dict[str, Any], *, volumes=None) -> dict[str, float]:
     data = argus_stats.client.overview()
     if not data:
         return {}
+    argus_volumes = {}
     try:
         fields, drives = argus_stats.readings(data, snap.get("gpuN", ""), _short_gpu_name,
-                                             snap.get("diskN"))
+                                             snap.get("diskN"), volumes_out=argus_volumes)
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
         return {}
+    if volumes is not None:
+        for name, values in argus_volumes.items():
+            volumes.setdefault(name, {}).update(values)
     selected = snap.get("diskN")
     if selected in drives:
         fields["diskIo"] = drives[selected]
@@ -247,6 +252,31 @@ def apply_argus(snap: dict[str, Any]) -> dict[str, float]:
         snap.update(fields)
         snap["source"] = "Argus"
     return drives
+
+
+def footer_rates(volumes: dict, previous: str, primary: str) -> dict:
+    """Both rates always belong to one volume. Break equal busy% by throughput."""
+    def valid(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    best = None
+    result = {"ioDisk": ""}
+    for name, values in sorted(volumes.items()):
+        if not re.fullmatch(r"[A-Z]:", name):
+            continue
+        busy = values.get("diskIo")
+        rates = {dest: values[key] for key, dest in (("diskRead", "ioRead"), ("diskWrite", "ioWrite"))
+                 if valid(values.get(key))}
+        if not valid(busy) and not rates:
+            continue
+        rank = (min(100, busy) if valid(busy) else -1,
+                sum(rates.values()), name == previous, name == primary)
+        if best is None or rank > best:
+            best = rank
+            result = {"ioDisk": name, **rates}
+    if not result["ioDisk"] and len(volumes) == 1 and primary in volumes:
+        result["ioDisk"] = primary
+    return result
 
 
 def list_disks() -> list[dict[str, Any]]:
@@ -469,7 +499,7 @@ class _Sampler:
         self._cpu_prev = self._read_cpu_times()
         self._pdh.collect()
 
-    def sample(self, drive: str | None = None) -> dict[str, Any]:
+    def sample(self, drive: str | None = None, *, volumes=None) -> dict[str, Any]:
         cpu = self._cpu_usage()
         ram = self._ram()
         root = _drive_root(drive)
@@ -478,6 +508,12 @@ class _Sampler:
         net_down, net_up = self._net()
         pdh = self._pdh.collect()
         self.drive_busy = pdh.get("drive_busy", {})
+        if volumes is not None:
+            volumes.clear()
+            for field in ("drive_busy", "diskRead", "diskWrite"):
+                dest = "diskIo" if field == "drive_busy" else field
+                for name, value in pdh.get(field, {}).items():
+                    volumes.setdefault(name, {})[dest] = value
         overlay = self._mahm.read()
         cpu_temp = None
         if overlay:

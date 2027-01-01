@@ -44,7 +44,10 @@ def check_windows_counters():
         s._uptime, s._cores = lambda: 123, lambda: 8
         s._nvml = s._adl = SimpleNamespace(read=lambda: None)
         with patch.object(pc_stats, "_sampler", s):
-            sample = pc_stats.snapshot("D:")
+            per_drive = {}
+            sample = pc_stats.snapshot("D:", volumes=per_drive)
+            assert pc_stats.footer_rates(per_drive, "", "D:") == {
+                "ioDisk":"C:", "ioRead":1024, "ioWrite":128}
             assert sample["gpu"] == 57 and sample["diskIo"] == 0
             assert sample["diskRead"] == 4096 and sample["diskWrite"] == 0
             assert pc_stats.drive_rows(["D:", "C:", "E:"], sample) == [
@@ -58,7 +61,8 @@ def check_windows_counters():
             e = pc_stats.snapshot("E:")
             assert e["diskN"] == "E:" and not {"diskIo", "diskRead", "diskWrite", "disk"}.intersection(e)
             fake.PdhCollectQueryData.return_value = 1
-            assert "diskIo" not in pc_stats.snapshot("D:")
+            assert "diskIo" not in pc_stats.snapshot("D:", volumes=per_drive)
+            assert per_drive == {}
             assert pc_stats.drive_rows(["D:"])[0][1] == -1
             fake.PdhOpenQueryW.assert_called_once()
         del s, q
@@ -88,7 +92,11 @@ with patch.object(argus_stats.client,"overview",return_value=None):
     original = snap.copy()
     assert not pc_stats.apply_argus(snap) and snap == original
 with patch.object(argus_stats.client,"overview",return_value=data):
-    assert pc_stats.apply_argus(snap) == {"C:":22}
+    per_drive = {"D:":{"diskIo":25, "diskRead":50, "diskWrite":0}}
+    assert pc_stats.apply_argus(snap, volumes=per_drive) == {"C:":22}
+    assert per_drive["C:"] == {"diskIo":22, "diskRead":2560, "diskWrite":0}
+    assert pc_stats.footer_rates(per_drive, "", "C:") == {
+        "ioDisk":"D:", "ioRead":50, "ioWrite":0}
     assert snap["vram"] == 25 and snap["vramU"] == 1024 and snap["vramT"] == 4096
     assert snap["gpu"] == 0 and snap["diskRead"] == 2560 and snap["diskIo"] == 22
     assert snap["diskWrite"] == 0

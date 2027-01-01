@@ -1246,7 +1246,7 @@ ApplicationWindow {
                                         }
                                         Button { text: "刷新"; onClicked: host.refreshScreenSources() }
                                     }
-                                    ScreenNote { text: "容量、活动率和底部读写速度跟随主监测盘。" }
+                                    ScreenNote { text: "单盘时底部读写速度跟随主盘，多盘时跟随卡片中 I/O 最忙的盘。" }
                                     Switch {
                                         objectName: "diskMultiSwitch"
                                         text: "多盘显示"

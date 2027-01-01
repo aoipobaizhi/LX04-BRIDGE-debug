@@ -768,11 +768,14 @@ def _draw_hud_body(canvas, colors: dict[str, str], cards: list, w: float, h: flo
         _draw_card(canvas, x, top, card_w, card_h, card, colors)
 
     down, up = metric_sample("netD"), metric_sample("netU")
+    drive = _LIVE.get("ioDisk", "") if _LIVE else "D:"
+    prefix = drive + " " if drive else ""
+    live = "ioDisk" in _LIVE
     for x, width, label in (
         (0.034, 0.23, "↓ " + down),
         (0.273, 0.23, "↑ " + up),
-        (0.512, 0.23, "读取  " + metric_sample("diskRead")),
-        (0.751, 0.22, "写入  " + metric_sample("diskWrite")),
+        (0.512, 0.23, prefix + "读取  " + metric_sample("ioRead" if live else "diskRead")),
+        (0.751, 0.22, prefix + "写入  " + metric_sample("ioWrite" if live else "diskWrite")),
     ):
         font = _font(_fit_size(11, False, label, w * width, 8))
         canvas.create_text(w*x, meter_top+dp(12), text=_fit(font,label,w*width),

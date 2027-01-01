@@ -859,6 +859,10 @@ public class BridgeService extends Service {
         STATE.argus = "Argus".equals(json.optString("source", ""));
         STATE.pcDiskRead = optNum(json, "diskRead");
         STATE.pcDiskWrite = optNum(json, "diskWrite");
+        STATE.footerDisk = json.has("ioDisk")
+                ? new BridgeState.FooterDisk(json.optString("ioDisk", ""),
+                        optNum(json, "ioRead"), optNum(json, "ioWrite"))
+                : null;
         STATE.pcGpuWatts = optNum(json, "gpuW");
         STATE.pcGpuFan = optNum(json, "gpuFan");
         STATE.pcGpuName = json.isNull("gpuN") ? "" : json.optString("gpuN", "");

@@ -67,7 +67,21 @@ class PlugTest {
     public static void main(String[] args) {
         Locale.setDefault(Locale.GERMANY);
         SystemClock.now = 60000;
+        applyPcStats(stats().put("diskN", "C:").put("diskRead", 120).put("diskWrite", 45)
+                .put("ioDisk", "D:").put("ioRead", 0).put("ioWrite", 2048));
+        assert STATE.pcDiskRead == 120 && STATE.pcDiskWrite == 45;
+        assert STATE.footerDisk.name.equals("D:") && STATE.footerDisk.read == 0
+                && STATE.footerDisk.write == 2048;
+        applyPcStats(new JSONObject().put("now", 42000));
+        assert STATE.footerDisk.name.equals("D:");
+        applyPcStats(stats().put("ioDisk", "F:").put("ioWrite", 12));
+        assert Float.isNaN(STATE.footerDisk.read) && STATE.footerDisk.write == 12;
+        applyPcStats(stats().put("ioDisk", "").put("diskRead", 99));
+        assert STATE.footerDisk.name.isEmpty() && Float.isNaN(STATE.footerDisk.read);
+        applyPcStats(stats().put("ioDisk", "malformed").put("ioRead", 100));
+        assert STATE.footerDisk.name.isEmpty() && Float.isNaN(STATE.footerDisk.read);
         applyPcStats(stats().put("plugW", 0).put("plugToday", 0).put("plugAge", 28.5));
+        assert STATE.footerDisk == null;
         assert STATE.plug.wattsAt(61500).equals("0") && STATE.plug.today.equals("今日 0.00 kWh");
         SystemClock.now = 61501;
         applyPcStats(new JSONObject().put("now", 41000));
@@ -92,9 +106,9 @@ class PlugTest {
         applyPcStats(stats());
         applyPcStats(new JSONObject().put("cpu", 50));
         assert STATE.plug == null;
-        applyPcStats(stats());
+        applyPcStats(stats().put("ioDisk", "E:").put("ioRead", 223));
         STATE.clearPeerData();
-        assert STATE.plug == null;
+        assert STATE.plug == null && STATE.footerDisk == null;
         System.out.println("PASS: plug watts, today, zero, stale, layout, disable, legacy host, disconnect");
     }
 }
@@ -107,7 +121,7 @@ public class JSONObject {
     public JSONObject put(String key, Object value) { data.put(key, value); return this; }
     public boolean has(String key) { return data.containsKey(key); }
     public boolean isNull(String key) { return data.get(key) == null; }
-    public String optString(String key, String alt) { return alt; }
+    public String optString(String key, String alt) { return (String)data.getOrDefault(key, alt); }
     public Object optJSONArray(String key) { return null; }
     public int optInt(String key, int alt) { return alt; }
     public long optLong(String key, long alt) { return alt; }

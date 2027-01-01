@@ -127,7 +127,9 @@ def check_delivery():
     bridge.set_labels("disk", ["C:  System", "D:  Backup", "E:"])
     counters = {"C:": 10, "D:": 42, "E:": 68}
 
-    def snapshot(letter):
+    def snapshot(letter, *, volumes):
+        volumes.update({k: dict(diskIo=v, diskRead=v*1024, diskWrite=v*2048)
+                        for k, v in counters.items()})
         a = counters[letter]
         return dict(cpu=8, diskN=letter, disk=a, diskRead=a*1024, diskWrite=a*1024*2)
 
@@ -144,24 +146,57 @@ def check_delivery():
          patch.object(pc_host.pc_stats, "drive_io", return_value=counters):
         first = send()
         assert first["diskN"] == "C:" and first["diskRead"] == 10240 and "disks" not in first
+        assert (first["ioDisk"], first["ioRead"], first["ioWrite"]) == ("C:", 10*1024, 10*2048)
+        assert "volumes" not in first
         bridge.setDiskIndex(1)
         main = send()
         assert main["diskN"] == "D:" and main["diskIo"] == 42 and main["diskWrite"] == 86016
         assert main["diskRead"] == 43008 and "disks" not in main
+        assert main["ioDisk"] == "D:" and main["ioRead"] == main["diskRead"]
         bridge.setDiskMulti(True)
         bridge.setDiskSlotIndex(0, 3)  # E: before C:
         multi = send()
         assert multi["disks"] == [["D:", 42, 42], ["E:", 68, 58], ["C:", 10, 58]]
+        assert (multi["ioDisk"], multi["ioRead"], multi["ioWrite"]) == ("E:", 68*1024, 68*2048)
+        counters["C:"] = 84
+        assert send()["ioDisk"] == "C:" and send()["diskN"] == "D:"
+        counters["C:"] = 10
         bridge.setDiskIndex(0)
         bridge.setDiskSlotIndex(1, 1)
         bridge.setDiskSlotIndex(2, 1)
         assert send()["disks"] == [["C:", 10, 10], ["E:", 68, 58]]
+        counters["D:"] = 99
+        assert send()["ioDisk"] == "E:"  # D: hidden
+        bridge.setDiskSlotIndex(0, 1)
+        only_c = send()
+        assert only_c["ioDisk"] == "C:" and len(only_c["disks"]) == 1
+        bridge.setDiskSlotIndex(0, 3)
         bridge.setDiskMulti(False)
-        assert "disks" not in send()
+        assert "disks" not in send() and send()["ioDisk"] == "C:"
         state = hud.default_state()
         hud.store_sub_metrics(state["cards"][2], ["disks"])
         host._sync_disk_card(state)
         assert not bridge.diskMulti and send()["disks"] == [["C:", 10, 10], ["E:", 68, 58]]
+
+
+def check_footer():
+    rates = pc_host.pc_stats.footer_rates
+    v = {"C:": dict(diskIo=1, diskRead=20000, diskWrite=0),
+         "D:": dict(diskIo=85, diskRead=1000, diskWrite=512),
+         "E:": dict(diskIo=85, diskRead=300, diskWrite=200),
+         "_Total": dict(diskIo=100, diskRead=50000)}
+    assert rates(v, "E:", "C:") == {"ioDisk":"D:", "ioRead":1000, "ioWrite":512}
+    v["E:"]["diskIo"] = 90
+    assert rates(v, "D:", "C:") == {"ioDisk":"E:", "ioRead":300, "ioWrite":200}
+    v["E:"]["diskWrite"] = float("nan")
+    assert rates(v, "D:", "C:") == {"ioDisk":"E:", "ioRead":300}
+    idle = {k:dict(diskIo=0, diskRead=0, diskWrite=0) for k in ("D:", "C:")}
+    assert rates(idle, "D:", "C:") == {"ioDisk":"D:", "ioRead":0, "ioWrite":0}
+    assert rates(idle, "F:", "C:")["ioDisk"] == "C:"
+    assert rates({}, "D:", "C:") == {"ioDisk":""}
+    assert rates({"D:":dict(diskIo=-1, diskRead=-1)}, "", "D:") == {"ioDisk":"D:"}
+    assert rates({"E:":dict(diskWrite=99), "D:":dict(diskRead=9)}, "", "D:") == {
+        "ioDisk":"E:", "ioWrite":99}
 
 
 def check_metrics():
@@ -170,6 +205,7 @@ def check_metrics():
                   vramU=2048, vramT=8192, ram=40, ramU=4, ramT=10, disk=42, diskU=42,
                   diskT=100, diskIo=23, diskN="D:", disks=[["D:", 23, 42]], netD=1024,
                   netU=800, cores=8, gpuN="GPU", cpuN="CPU", diskRead=0, diskWrite=2097152,
+                  ioDisk="E:", ioRead=1024, ioWrite=0,
                   plugEnabled=True, plugW=0, plugToday=0, plugAge=1, up=3600, source="Argus")
     with patch("qt_ui.socket.gethostname", return_value="PC"):
         bridge.set_stats(dict(sample, now=1))
@@ -197,6 +233,7 @@ def check_metrics():
         canvas = Mock()
         hud._draw_hud_body(canvas, hud.palette(False), hud.default_state()["cards"], 800, 480)
         labels = [item.kwargs["text"] for item in canvas.create_text.call_args_list]
+        assert "E: 读取  1.0 KB/s" in labels and "E: 写入  0 B/s" in labels
         assert "插座 0 W" in labels and "今日 0.00 kWh" in labels
         assert not set(labels).intersection({"USB ADB", "麦克风", "扬声器"})
         bridge.set_stats(dict(sample, now=3, diskN="C:", plugAge=32))
@@ -210,5 +247,6 @@ if __name__ == "__main__":
         check_slots()
         check_preview()
         check_delivery()
+        check_footer()
         check_metrics()
     print("PASS: disk style round trip, remote edits, auto/unused slots, preview, refresh")

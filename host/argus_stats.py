@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -103,7 +104,7 @@ class Argus:
             return None
 
 
-def readings(data, gpu_name, short_name, selected=None):
+def readings(data, gpu_name, short_name, selected=None, *, volumes_out=None):
     """Whitelist metrics. Do not forward full MCP responses or process data."""
     out = {}
     cpu = data.get("cpu") or {}
@@ -135,15 +136,21 @@ def readings(data, gpu_name, short_name, selected=None):
         # Physical-drive counters cannot distinguish partitions. Leave the
         # per-volume Windows samples intact if Argus reports a shared disk.
         volumes = d.get("volumes") or []
-        if len(volumes) != 1:
+        if (not isinstance(volumes, list) or len(volumes) != 1
+                or not isinstance(volumes[0], str)
+                or not re.fullmatch(r"[A-Za-z]:[\\/]?", volumes[0])):
             continue
         letter = volumes[0][:2].upper()
+        sample = {}
+        for field, dest in (("readKiBps", "diskRead"), ("writeKiBps", "diskWrite")):
+            if _number(d.get(field)):
+                sample[dest] = round(d[field] * 1024)
         if letter == selected:
-            for field, dest in (("readKiBps", "diskRead"), ("writeKiBps", "diskWrite")):
-                if _number(d.get(field)):
-                    out[dest] = round(d[field] * 1024)
+            out.update(sample)
         if _number(d.get("activePercent")):
-            busy[letter] = min(100, d["activePercent"])
+            sample["diskIo"] = busy[letter] = min(100, d["activePercent"])
+        if volumes_out is not None and sample:
+            volumes_out[letter] = sample
     return out, busy
 
 

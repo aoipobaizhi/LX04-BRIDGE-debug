@@ -74,6 +74,20 @@ final class BridgeState {
     volatile boolean argus;
     volatile float pcDiskRead = Float.NaN;
     volatile float pcDiskWrite = Float.NaN;
+    // Keep the two rates and their drive label together across a UI redraw.
+    static final class FooterDisk {
+        final String name;
+        final float read, write;
+
+        FooterDisk(String name, float read, float write) {
+            boolean valid = name != null && name.length() == 2 && name.charAt(1) == ':'
+                    && name.charAt(0) >= 'A' && name.charAt(0) <= 'Z';
+            this.name = valid ? name : "";
+            this.read = valid ? read : Float.NaN;
+            this.write = valid ? write : Float.NaN;
+        }
+    }
+    volatile FooterDisk footerDisk;
     volatile float pcVramUsed = Float.NaN;
     volatile float pcVramTotal = Float.NaN;
     volatile float pcCpu = Float.NaN;
@@ -164,6 +178,7 @@ final class BridgeState {
         pcRam = pcRamUsed = pcRamTotal = Float.NaN;
         pcDisk = pcDiskUsed = pcDiskTotal = pcDiskIo = Float.NaN;
         pcDiskRead = pcDiskWrite = pcNetDown = pcNetUp = Float.NaN;
+        footerDisk = null;
         pcUptime = pcCores = 0;
         diskRows = java.util.Collections.emptyList();
         sparks.clear();

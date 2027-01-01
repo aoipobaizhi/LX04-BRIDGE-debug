@@ -1012,6 +1012,9 @@ class HostBridge(QObject):
             "gpuFan": f"{fan:.0f}%" if fan is not None else "",
             "cores": f"{int(cores)} 核" if cores else "",
             "diskN": str(snap.get("diskN") or ""),
+            "ioDisk": str(snap.get("ioDisk") or ""),
+            "ioRead": _fmt_rate(num("ioRead")) if num("ioRead") is not None else "",
+            "ioWrite": _fmt_rate(num("ioWrite")) if num("ioWrite") is not None else "",
             "plugEnabled": bool(snap.get("plugEnabled")),
             "plugW": (f"{watts:g} W" if watts == int(watts) else f"{watts:.1f} W")
                      if watts is not None else "",

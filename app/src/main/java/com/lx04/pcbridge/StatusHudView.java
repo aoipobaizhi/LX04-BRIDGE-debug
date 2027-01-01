@@ -754,8 +754,10 @@ public class StatusHudView extends View {
         float base = meterTop + dp(12);
         String down = "↓ " + formatRate(s.pcNetDown);
         String up = "↑ " + formatRate(s.pcNetUp);
-        String read = "读取  " + (Float.isNaN(s.pcDiskRead) ? "—" : formatRate(s.pcDiskRead));
-        String write = "写入  " + (Float.isNaN(s.pcDiskWrite) ? "—" : formatRate(s.pcDiskWrite));
+        BridgeState.FooterDisk drive = s.footerDisk;
+        String prefix = drive == null || drive.name.isEmpty() ? "" : drive.name + " ";
+        String read = prefix + "读取  " + formatRate(drive == null ? s.pcDiskRead : drive.read);
+        String write = prefix + "写入  " + formatRate(drive == null ? s.pcDiskWrite : drive.write);
         float step = s.playMeter ? w * .191f : (w - dp(24)) / 4f;
         float leftEdge = dp(18);
         drawFooter(canvas, down, leftEdge, base, step - dp(6));

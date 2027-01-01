@@ -6,10 +6,10 @@
 
 ## v179 自用版
 
-基于[上游 v143](https://github.com/ndpyzwy-0w0/LX04-BRIDGE/tree/v143) 继续修改。电脑端和音箱端均为 **v179**。此前的无线连接、多盘监测和修复记录保留在 [v142 的分支说明](https://github.com/aoipobaizhi/LX04-BRIDGE-debug/blob/12a0e62d15ab05863ce85402aa815cdde4c3e1e9/README.md)。
+基于[上游 v143](https://github.com/ndpyzwy-0w0/LX04-BRIDGE/tree/v143) 继续修改。电脑端和音箱端均为 **v179**。[下载两端完整安装包](https://github.com/aoipobaizhi/LX04-BRIDGE-debug/releases/tag/v179) · [v142 分支说明](https://github.com/aoipobaizhi/LX04-BRIDGE-debug/blob/12a0e62d15ab05863ce85402aa815cdde4c3e1e9/README.md)
 
 - **状态卡片**　在电脑端打开「屏幕 → 卡片与背景 → 编辑卡片」。四个位置可以互换，每个位置可从 27 个指标中选一张卡片。卡片样式和背景同步后由音箱确认。
-- **硬盘监测**　主盘决定容量、活动率和底部读写速度。多盘卡片最多显示四个盘，可分别指定盘符。
+- **硬盘监测**　卡片只显示一个盘时，底栏固定显示该盘的读写速度。显示多个盘时，底栏标出卡片中 I/O 活跃率最高的盘符，同时显示它的读取和写入速度。隐藏的盘不参与比较。独立的磁盘指标卡仍跟随主监测盘。
 - **扩展桌面**　支持主屏镜像和独立扩展屏。扩展屏需要 Parsec 虚拟显示驱动。启用触控后，单指操作 Windows，双指横滑切屏，双指下滑返回详情。切回详情会保留虚拟屏，点「关闭扩展屏」才会主动移除。
 - **时钟与开机**　离线时显示壁纸时钟。开机按钮依赖已配置的小爱语音指令。电脑端可在登录时启动、缩至托盘并自动重连。
 - **米家插座**　可选的独立助手读取米家智能插座 4 的实时功率和今日用电量。[构建说明](host/plug/BUILD.md)和[许可](host/plug/LICENSE)单独保留。
