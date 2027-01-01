@@ -30,6 +30,29 @@ public class BridgeService extends Service {
     private TcpToastServer toastServer;
     private UsbMonitor usbMonitor;
     private PowerManager.WakeLock wakeLock;
+    private android.net.wifi.WifiManager.WifiLock streamWifi;
+
+    private synchronized void syncStreamWifi(boolean active) {
+        try {
+            if (active && STATE.clientConnected && STATE.clientIsLan && STATE.screenMirror) {
+                if (streamWifi == null) {
+                    android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)
+                            getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wifi == null) return;
+                    int mode = android.os.Build.VERSION.SDK_INT >= 29 ?
+                            android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY :
+                            android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    streamWifi = wifi.createWifiLock(mode, "LX04:stream");
+                    streamWifi.setReferenceCounted(false);
+                }
+                if (!streamWifi.isHeld()) streamWifi.acquire();
+            } else if (streamWifi != null && streamWifi.isHeld()) {
+                streamWifi.release();
+            }
+        } catch (RuntimeException ignored) {
+            // Some firmware builds do not offer a Wi-Fi performance lock.
+        }
+    }
     private long lastAudioMs;
     private static AudioManager audioManager;
     private static android.media.AudioManager.OnAudioFocusChangeListener audioFocus;
@@ -44,8 +67,11 @@ public class BridgeService extends Service {
         STATE.lightTheme = DisplayPrefs.isLightTheme(this);
         STATE.uiHidden = DisplayPrefs.isUiHidden(this);
         setSysRotation(this, DisplayPrefs.sysRotation(this));
+        STATE.desktopTouchEnabled = DisplayPrefs.isDesktopTouchEnabled(this);
         STATE.screenMirror = DisplayPrefs.isScreenMirror(this);
+        if (STATE.screenMirror) STATE.lastDesktop = false;
         STATE.autoHideMute = DisplayPrefs.isAutoHideMute(this);
+        STATE.playMeter = DisplayPrefs.playMeter(this);
         STATE.diskShowUsed = DisplayPrefs.diskShowUsed(this);
         STATE.bootStart = DisplayPrefs.isBootStart(this);
         loadClockPrefs(this);
@@ -66,14 +92,30 @@ public class BridgeService extends Service {
         server = new TcpBridgeServer(STATE, new TcpBridgeServer.Callbacks() {
             @Override
             public void prepareForClient() {
+                long epoch = STATE.clearPeerData();
+                // Keep controls hidden during negotiation. Old hosts never send a mask.
+                new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+                    if (STATE.useLegacyAudioControls(epoch)) MainActivity.refreshHud();
+                }, 8_000L);
             }
 
             @Override
             public void onClient(boolean connected, String helloAckName) {
-                STATE.clientConnected = connected;
                 STATE.pcName = helloAckName == null ? "" : helloAckName;
+                STATE.clientConnected = connected;
+                syncStreamWifi(connected);
                 if (!connected) {
+                    STATE.clearPeerData();
                     ScreenMirror.INSTANCE.clear();
+                    synchronized (STATE) {
+                        if (STATE.virtualDesktop) STATE.screenMirror = false;
+                        STATE.virtualDesktop = false;
+                        STATE.desktopActive = false;
+                        STATE.desktopFailed = false;
+                        STATE.desktopClose = STATE.desktopRetry = 0;
+                        STATE.desktopOptions = null;
+                        STATE.desktopRequest = null;
+                    }
                     STATE.mirrorTitle = "";
                     STATE.toastOverlay = false;
                     STATE.toastTitle = "";
@@ -82,10 +124,8 @@ public class BridgeService extends Service {
                     refreshWifiState();
                 }
                 if (connected) {
+                    MainActivity.refreshHud();
                     playback.start();
-                    if (audioManager != null) {
-                        audioManager.setStreamMute(AudioManager.STREAM_MUSIC, false);
-                    }
                     refreshHeadline();
                 } else {
                     stopMic();
@@ -104,7 +144,10 @@ public class BridgeService extends Service {
 
             @Override
             public void onFile(int slot, byte[] jpeg) {
-                HudBackground.INSTANCE.put(BridgeService.this, slot, jpeg);
+                if (HudBackground.INSTANCE.put(BridgeService.this, slot, jpeg)) {
+                    STATE.flushStatus = true;
+                    MainActivity.refreshHud();
+                }
             }
 
             @Override
@@ -124,6 +167,12 @@ public class BridgeService extends Service {
                     // 上位机点「清除配对」：音箱也忘掉 token，否则局域网监听会一直开着。
                     WifiPairServer.INSTANCE.forget();
                     refreshWifiState();
+                    return;
+                }
+                if ("audio_controls".equals(cmd)) {
+                    if (STATE.updateAudioControls(json.optInt("mask", -1), json.optLong("rev", -1))) {
+                        MainActivity.refreshHud();
+                    }
                     return;
                 }
                 if ("gain".equals(cmd)) {
@@ -169,17 +218,76 @@ public class BridgeService extends Service {
                     return;
                 } else if ("hud_bg".equals(cmd)) {
                     applyHudBg(json);
+                    STATE.flushStatus = true;
+                    MainActivity.refreshHud();
                     return;
                 } else if ("hud_opacity".equals(cmd)) {
                     setHudBgAlpha(BridgeService.this, json.optInt("alpha", HudBackground.DEFAULT_ALPHA));
+                    STATE.flushStatus = true;
+                    MainActivity.refreshHud();
                     return;
                 } else if ("pc_stats".equals(cmd)) {
                     applyPcStats(json);
                     return;
+                } else if ("touch_session".equals(cmd)) {
+                    synchronized (STATE) {
+                        if (!STATE.clientConnected || !STATE.screenMirror || !STATE.virtualDesktop
+                                || json.optLong("view", -1) != STATE.desktopTouchView) return;
+                        STATE.desktopTouchSession = Math.max(0, json.optLong("session", 0));
+                    }
+                    if (json.optBoolean("failed")) {
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                                android.widget.Toast.makeText(BridgeService.this,
+                                "触控暂不可用，请返回详情后重新进入扩展屏", android.widget.Toast.LENGTH_SHORT).show());
+                    }
+                    MainActivity.refreshHud();
+                    return;
+                } else if ("desktop_state".equals(cmd)) {
+                    synchronized (STATE) {
+                        boolean retained = json.optBoolean("active", false);
+                        if (!retained) {
+                            STATE.desktopClose = 0;
+                            if (!STATE.virtualDesktop) STATE.lastDesktop = false;
+                        }
+                        if (!STATE.virtualDesktop && STATE.desktopClose == 0) {
+                            STATE.desktopActive = retained;
+                            if (!retained) STATE.desktopOptions = null;
+                        }
+                    }
+                    MainActivity.refreshHud();
+                    return;
+                } else if ("desktop_options".equals(cmd)) {
+                    synchronized (STATE) {
+                        if (STATE.desktopActive) {
+                            STATE.desktopOptions = json;
+                            STATE.desktopRequest = null;
+                        }
+                    }
+                    return;
+                } else if ("screen_mode".equals(cmd)) {
+                    String mode = json.optString("mode", "");
+                    if ("close_extended".equals(mode)) {
+                        closeDesktop(BridgeService.this);
+                    } else if ("status".equals(mode) || "mirror".equals(mode) || "extended".equals(mode)) {
+                        setDisplayMode(BridgeService.this, !"status".equals(mode), "extended".equals(mode));
+                        if (json.optBoolean("reveal", false)) {
+                            if (STATE.uiHidden) setUiHidden(BridgeService.this, false);
+                            MainActivity.revealScreen(BridgeService.this);
+                        }
+                    }
+                    return;
+                } else if ("cursor".equals(cmd)) {
+                    ScreenMirror.INSTANCE.cursor(json);
+                    return;
                 } else if ("mirror_info".equals(cmd) || "screen_mirror".equals(cmd)) {
+                    if (json.has("extended") && (!STATE.screenMirror ||
+                            json.optBoolean("extended") != STATE.virtualDesktop)) return;
+                    STATE.desktopFailed = STATE.virtualDesktop && json.optBoolean("desktopError");
+                    if (STATE.desktopFailed) STATE.desktopTouchSession = 0;
                     if (json.has("title")) {
                         STATE.mirrorTitle = json.optString("title", "");
                     }
+                    MainActivity.refreshHud();
                     return;
                 } else if ("toast_overlay".equals(cmd)) {
                     applyToastOverlay(json);
@@ -199,6 +307,7 @@ public class BridgeService extends Service {
         });
         usbMonitor.start();
         WifiPairServer.INSTANCE.attach(this, BridgeService::refreshWifiState);
+        WifiPairServer.INSTANCE.cursorReceiver = ScreenMirror.INSTANCE::motionPacket;
         WifiPairServer.INSTANCE.restore();
         refreshWifiState();
         server.start();
@@ -221,6 +330,8 @@ public class BridgeService extends Service {
     @Override
     public void onDestroy() {
         Watchdog.schedule(this);
+        WifiPairServer.INSTANCE.cursorReceiver = null;
+        syncStreamWifi(false);
         if (usbMonitor != null) {
             usbMonitor.stop();
         }
@@ -233,6 +344,8 @@ public class BridgeService extends Service {
         if (server != null) {
             server.stop();
         }
+        STATE.clientConnected = false;
+        STATE.clearPeerData();
         WifiPairServer.INSTANCE.stop();
         stopMic();
         if (playback != null) {
@@ -346,6 +459,39 @@ public class BridgeService extends Service {
             ack.put("title", STATE.toastTitle);
             sendToastEvent(ack);
         } catch (Exception ignored) {
+        }
+    }
+
+    private static long contactSession, contactId;
+
+    // UI thread. Touch only travels over the paired control connection, never the toast socket.
+    static boolean sendDesktopTouch(String action, float x, float y) {
+        BridgeService svc = instance;
+        boolean cancel = "cancel".equals(action);
+        if (svc == null || svc.server == null || !STATE.clientConnected) return false;
+        long session = STATE.desktopTouchSession;
+        if (!cancel && (session <= 0 || !STATE.desktopTouchEnabled || !STATE.virtualDesktop
+                || !STATE.screenMirror || STATE.desktopFailed || STATE.toastOverlay || STATE.uiHidden
+                || !ScreenMirror.INSTANCE.hasFrame() || ScreenMirror.INSTANCE.stale()
+                || !(x >= 0 && x <= 1 && y >= 0 && y <= 1))) return false;
+        if ("down".equals(action)) {
+            contactSession = session;
+            contactId++;
+        } else if (contactSession == 0 || (!cancel && session != contactSession)) return false;
+        try {
+            JSONObject event = new JSONObject();
+            event.put("cmd", "desktop_touch");
+            event.put("session", contactSession);
+            event.put("id", contactId);
+            event.put("act", action);
+            event.put("x", x);
+            event.put("y", y);
+            svc.server.sendEvent(event);
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        } finally {
+            if (cancel || "up".equals(action)) contactSession = 0;
         }
     }
 
@@ -487,17 +633,54 @@ public class BridgeService extends Service {
         }
     }
 
-    public static void setScreenMirror(android.content.Context context, boolean on) {
-        STATE.screenMirror = on;
-        STATE.flushStatus = true;
-        if (!on) {
-            STATE.mirrorTitle = "";
-            if (!STATE.toastOverlay) {
-                ScreenMirror.INSTANCE.clear();
+    static void setDisplayMode(android.content.Context context, boolean on, boolean extended) {
+        synchronized (STATE) {
+            if (extended && !STATE.clientConnected) return;
+            if (STATE.virtualDesktop != extended || !on || !STATE.screenMirror) {
+                STATE.mirrorTitle = "";
+                if (!STATE.toastOverlay) ScreenMirror.INSTANCE.clear();
             }
+            if (!on || !extended || !STATE.virtualDesktop || !STATE.screenMirror) {
+                STATE.desktopTouchSession = 0;
+                STATE.desktopTouchView++;
+            }
+            STATE.virtualDesktop = on && extended;
+            if (on) STATE.lastDesktop = extended;
+            STATE.desktopFailed = false;
+            STATE.desktopRetry = 0;
+            if (STATE.virtualDesktop) {
+                STATE.desktopClose = 0;
+                STATE.desktopActive = true;
+            }
+            STATE.screenMirror = on;
+            // Virtual displays are opt-in per session, never restore them on reconnect.
+            if (context != null) DisplayPrefs.setScreenMirror(context, on && !extended);
+            STATE.flushStatus = true;
         }
-        if (context != null) {
-            DisplayPrefs.setScreenMirror(context, on);
+        BridgeService service = instance;
+        if (service != null) service.syncStreamWifi(on);
+        MainActivity.refreshHud();
+    }
+
+    static void retryDesktop() {
+        synchronized (STATE) {
+            if (!STATE.clientConnected || !STATE.virtualDesktop || !STATE.desktopFailed) return;
+            STATE.desktopRetry = android.os.SystemClock.elapsedRealtime();
+            STATE.desktopFailed = false;
+            STATE.mirrorTitle = "正在重新连接扩展屏…";
+            STATE.flushStatus = true;
+        }
+        MainActivity.refreshHud();
+    }
+
+    static void closeDesktop(android.content.Context context) {
+        synchronized (STATE) {
+            STATE.desktopClose = android.os.SystemClock.elapsedRealtime();
+            STATE.lastDesktop = false;
+            STATE.desktopActive = false;
+            STATE.desktopOptions = null;
+            STATE.desktopRequest = null;
+            setDisplayMode(context, false, false);
         }
     }
 
@@ -576,6 +759,8 @@ public class BridgeService extends Service {
     private void applyHudStyle(JSONObject json) {
         STATE.hudStyle.applyJson(json);
         persistHudStyle(this);
+        STATE.flushStatus = true;
+        MainActivity.refreshHud();
     }
 
     private static void refreshHeadlineStatic() {
@@ -650,81 +835,79 @@ public class BridgeService extends Service {
         if (json.has("tz")) {
             STATE.pcTzMin = json.optInt("tz", 0);
         }
-        if (!json.has("cpu")) {
+        if (!json.optBoolean("enabled", true)) {
+            if (STATE.pcStatsValid) {
+                STATE.clearPcStats();
+                MainActivity.refreshHud();
+            }
             return;
         }
-        STATE.pcStatsValid = true;
-        STATE.pcStatsAt = SystemClock.elapsedRealtime();
-        STATE.pcCpu = (float) json.optDouble("cpu", 0);
+        // Older hosts also send clock-only packets; these do not renew the
+        // sample or erase an otherwise fresh set of measurements.
+        if (!json.has("cpu") && !json.has("ram") && !json.has("disk")
+                && !json.has("disks") && !json.has("gpu")) return;
+        boolean first = !STATE.hasPcStats();
+        if (first && STATE.pcStatsValid) STATE.clearPcStats();
+        STATE.pcCpu = optNum(json, "cpu");
         STATE.pcCpuTemp = optNum(json, "cpuT");
         STATE.pcGpu = optNum(json, "gpu");
         STATE.pcGpuTemp = optNum(json, "gpuT");
         STATE.pcVram = optNum(json, "vram");
+        STATE.pcVramUsed = optNum(json, "vramU");
+        STATE.pcVramTotal = optNum(json, "vramT");
+        STATE.pcCpuName = json.isNull("cpuN") ? "" : json.optString("cpuN", "");
+        STATE.argus = "Argus".equals(json.optString("source", ""));
+        STATE.pcDiskRead = optNum(json, "diskRead");
+        STATE.pcDiskWrite = optNum(json, "diskWrite");
         STATE.pcGpuWatts = optNum(json, "gpuW");
         STATE.pcGpuFan = optNum(json, "gpuFan");
-        String gpuName = json.optString("gpuN", "");
-        if (!gpuName.isEmpty()) {
-            STATE.pcGpuName = gpuName;
-        }
-        STATE.pcRam = (float) json.optDouble("ram", 0);
-        STATE.pcRamUsed = (float) json.optDouble("ramU", 0);
-        STATE.pcRamTotal = (float) json.optDouble("ramT", 0);
-        if (json.has("disks")) {
-            // [[盘符, IO%, 占用%], ...]（旧格式只有 [盘符, 占用%]），最多 4 组
-            org.json.JSONArray rows = json.optJSONArray("disks");
-            java.util.List<String> names = new java.util.ArrayList<>();
-            java.util.List<Float> ios = new java.util.ArrayList<>();
-            java.util.List<Float> useds = new java.util.ArrayList<>();
-            if (rows != null) {
-                for (int i = 0; i < rows.length() && names.size() < 4; i++) {
-                    org.json.JSONArray pair = rows.optJSONArray(i);
-                    if (pair == null || pair.length() < 2) {
-                        continue;
-                    }
-                    String name = pair.optString(0, "").trim();
-                    if (name.isEmpty()) {
-                        continue;
-                    }
-                    if (pair.length() >= 3) {
-                        ios.add((float) pair.optDouble(1, -1));
-                        useds.add((float) pair.optDouble(2, -1));
-                    } else {
-                        ios.add(-1f);
-                        useds.add((float) pair.optDouble(1, -1));
-                    }
-                    names.add(name);
-                }
-            }
-            float[] ioArr = new float[ios.size()];
-            float[] usedArr = new float[useds.size()];
-            for (int i = 0; i < ioArr.length; i++) {
-                ioArr[i] = ios.get(i);
-                usedArr[i] = useds.get(i);
-            }
-            STATE.diskNames = names;
-            STATE.diskIo = ioArr;
-            STATE.diskUsed = usedArr;
-        }
-        STATE.pcDisk = (float) json.optDouble("disk", 0);
-        STATE.pcDiskUsed = (float) json.optDouble("diskU", 0);
-        STATE.pcDiskTotal = (float) json.optDouble("diskT", 0);
+        STATE.pcGpuName = json.isNull("gpuN") ? "" : json.optString("gpuN", "");
+        STATE.pcRam = optNum(json, "ram");
+        STATE.pcRamUsed = optNum(json, "ramU");
+        STATE.pcRamTotal = optNum(json, "ramT");
+        STATE.diskRows = diskRows(json.optJSONArray("disks"));
+        STATE.pcDisk = optNum(json, "disk");
+        STATE.pcDiskUsed = optNum(json, "diskU");
+        STATE.pcDiskTotal = optNum(json, "diskT");
         STATE.pcDiskIo = optNum(json, "diskIo");
-        String diskName = json.optString("diskN", "");
-        if (!diskName.isEmpty()) {
-            STATE.pcDiskName = diskName;
-        }
-        STATE.pcNetDown = (float) json.optDouble("netD", 0);
-        STATE.pcNetUp = (float) json.optDouble("netU", 0);
+        STATE.pcDiskName = json.isNull("diskN") ? "" : json.optString("diskN", "");
+        STATE.pcNetDown = optNum(json, "netD");
+        STATE.pcNetUp = optNum(json, "netU");
         STATE.pcUptime = json.optLong("up", 0);
         STATE.pcCores = json.optInt("cores", 0);
+        long receivedAt = SystemClock.elapsedRealtime();
+        STATE.plug = json.optBoolean("plugEnabled", false)
+                ? new BridgeState.PlugReading(optNum(json, "plugW"), optNum(json, "plugToday"),
+                        optNum(json, "plugAge"), receivedAt) : null;
+        STATE.pcStatsAt = receivedAt;
         STATE.sparks.record(STATE);
+        STATE.pcStatsValid = true;
+        if (first) MainActivity.refreshHud();
+    }
+
+    private static java.util.List<BridgeState.DiskRow> diskRows(JSONArray rows) {
+        if (rows == null || rows.length() == 0) return java.util.Collections.emptyList();
+        java.util.List<BridgeState.DiskRow> result = new java.util.ArrayList<>(4);
+        for (int i = 0; i < rows.length() && result.size() < 4; i++) {
+            JSONArray pair = rows.optJSONArray(i);
+            if (pair == null || pair.length() < 2 || pair.isNull(0)) continue;
+            String name = pair.optString(0, "").trim();
+            if (name.isEmpty()) continue;
+            // Legacy rows are [drive, used], newer rows [drive, io, used].
+            boolean legacy = pair.length() == 2;
+            float io = legacy ? -1f : (float) pair.optDouble(1, -1);
+            float used = (float) pair.optDouble(legacy ? 1 : 2, -1);
+            result.add(new BridgeState.DiskRow(name, io, used));
+        }
+        return java.util.Collections.unmodifiableList(result);
     }
 
     private static float optNum(JSONObject json, String key) {
         if (!json.has(key) || json.isNull(key)) {
             return Float.NaN;
         }
-        return (float) json.optDouble(key, Double.NaN);
+        float value = (float) json.optDouble(key, Double.NaN);
+        return Float.isFinite(value) ? value : Float.NaN;
     }
 
     private void startMic() {

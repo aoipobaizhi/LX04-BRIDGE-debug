@@ -174,6 +174,10 @@ def _qi(ptr, iid: GUID):
     return out
 
 
+class UnsupportedFormat(Exception):
+    """Only 32-bit BGRA surfaces can be passed directly to StretchDIBits."""
+
+
 class AccessLost(Exception):
     pass
 
@@ -349,7 +353,8 @@ class DxgiGrab:
 
     def _pull(self) -> None:
         got = False
-        while True:
+        # A continuously updating desktop must not starve the encoder.
+        for _ in range(3):
             hr = self._take(0)
             if _u(hr) == DXGI_ERROR_WAIT_TIMEOUT:
                 break
@@ -383,6 +388,9 @@ class DxgiGrab:
                     )(_vtbl(tex)[10])
                 desc = D3D11_TEXTURE2D_DESC()
                 self._getdesc(tex, ctypes.byref(desc))
+                # HDR desktops may supply RGBA16F, with twice the pixel stride.
+                if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM:
+                    raise UnsupportedFormat(desc.Format)
                 if not self.staging or desc.Width != self.w or desc.Height != self.h:
                     self._make_staging(desc)
                 self._copy(self.ctx, self.staging, tex)
@@ -401,7 +409,7 @@ class DxgiGrab:
         desc.Height = src.Height
         desc.MipLevels = 1
         desc.ArraySize = 1
-        desc.Format = src.Format or DXGI_FORMAT_B8G8R8A8_UNORM
+        desc.Format = src.Format
         desc.SampleDesc.Count = 1
         desc.Usage = D3D11_USAGE_STAGING
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ

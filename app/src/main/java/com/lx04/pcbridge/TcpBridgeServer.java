@@ -125,7 +125,27 @@ final class TcpBridgeServer {
             o.put("lightTheme", state.lightTheme);
             o.put("sysRotation", state.sysRotation);
             o.put("uiHidden", state.uiHidden);
-            o.put("screenMirror", state.screenMirror);
+            synchronized (state) {
+                o.put("screenMirror", state.screenMirror);
+                o.put("avcReady", state.avcReady);
+                o.put("avcPlaying", state.videoCodec == 1);
+                o.put("videoReady",state.videoReady);
+                o.put("videoCodec",state.videoCodec);
+                o.put("videoWaitMs",state.videoWaitMs);
+                if (state.screenMirror) {
+                    o.put("cursorUdp", state.lastCursorUdp > 0 &&
+                            SystemClock.elapsedRealtime() - state.lastCursorUdp < 650);
+                }
+                o.put("virtualDesktop", state.virtualDesktop);
+                o.put("desktopActive", state.desktopActive);
+                if (state.virtualDesktop) {
+                    o.put("desktopTouch", state.desktopTouchEnabled);
+                    o.put("touchView", state.desktopTouchView);
+                }
+                o.put("desktopClose", state.desktopClose);
+                if (state.virtualDesktop) o.put("desktopRetry", state.desktopRetry);
+                if (state.desktopActive) o.put("desktopRequest", state.desktopRequest);
+            }
             o.put("toastOverlay", state.toastOverlay);
             o.put("clientIsLan", state.clientIsLan);
             o.put("wifiOn", state.wifiOn);
@@ -137,6 +157,7 @@ final class TcpBridgeServer {
             o.put("hudStyle", state.hudStyle.toStatusJson());
             JSONObject bg = new JSONObject();
             bg.put("sel", HudBackground.INSTANCE.selected());
+            bg.put("version", HudBackground.INSTANCE.version());
             bg.put("alpha", HudBackground.INSTANCE.alpha());
             org.json.JSONArray used = new org.json.JSONArray();
             for (int i = 0; i < HudBackground.SLOTS; i++) {
@@ -223,7 +244,6 @@ final class TcpBridgeServer {
                 socket.setSendBufferSize(64 * 1024);
             } catch (Exception ignored) {
             }
-            callbacks.prepareForClient();
             OutputStream out = socket.getOutputStream();
             InputStream in = socket.getInputStream();
             out.write(Protocol.encode(Protocol.HELLO, (byte) 0, seq.incrementAndGet(),
@@ -242,6 +262,9 @@ final class TcpBridgeServer {
                 }
                 closeQuietly(client);
                 client = socket;
+                // Reset peer data only for the authenticated replacement.
+                // HELLO_ACK can call onClient(true) again on this same socket.
+                callbacks.prepareForClient();
                 state.clientIsLan = !socket.getInetAddress().isLoopbackAddress();
                 callbacks.onClient(true, "");
             }
@@ -365,6 +388,13 @@ final class TcpBridgeServer {
             o.put("encoding", "pcm_s16le");
             o.put("port", Protocol.PORT);
             o.put("videoPort", Protocol.VIDEO_PORT);
+            o.put("cursorOverlay", true);
+            o.put("videoSource", true);
+            o.put("desktopTouch", true);
+            o.put("cursorSprite", true);
+            o.put("cursorMotion", true);
+            o.put("avcStream", true);
+            o.put("videoV2", true);
             o.put("toastPort", Protocol.TOAST_PORT);
             return o.toString().getBytes(StandardCharsets.UTF_8);
         } catch (Exception e) {

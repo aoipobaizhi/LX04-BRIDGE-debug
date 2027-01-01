@@ -28,6 +28,7 @@ final class HudBackground {
     private final BitmapFactory.Options decode = new BitmapFactory.Options();
     private Context app;
     private int selected = NONE;
+    private int version;
     private int alpha = DEFAULT_ALPHA;
 
     private HudBackground() {
@@ -74,6 +75,7 @@ final class HudBackground {
         bitmaps[slot] = next;
         used[slot] = true;
         selected = slot;
+        version++;
         persist();
         return true;
     }
@@ -123,6 +125,10 @@ final class HudBackground {
 
     synchronized int selected() {
         return selected;
+    }
+
+    synchronized int version() {
+        return version;
     }
 
     synchronized boolean used(int slot) {
@@ -217,16 +223,8 @@ final class HudBackground {
             out.flush();
             out.close();
             out = null;
-            if (file.exists() && !file.delete()) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                return false;
-            }
-            if (!tmp.renameTo(file)) {
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
-                return false;
-            }
+            // Same directory: keep the old wallpaper intact on a failed replacement.
+            android.system.Os.rename(tmp.getAbsolutePath(), file.getAbsolutePath());
             return true;
         } catch (Exception e) {
             if (tmp.exists()) {

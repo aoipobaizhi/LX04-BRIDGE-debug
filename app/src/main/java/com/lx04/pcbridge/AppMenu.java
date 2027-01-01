@@ -10,12 +10,17 @@ import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.ViewConfiguration;
-import android.widget.OverScroller;
 
 final class AppMenu {
     private static final int PAGE_HUD = 0;
     private static final int PAGE_SETTINGS = 1;
     private static final int PAGE_BG = 2;
+    private static final int PAGE_DESKTOP = 3;
+    private final RectF[] desktopButtons = {new RectF(), new RectF(), new RectF(),
+            new RectF(), new RectF(), new RectF(), new RectF()};
+    private final String[] desktopValues = new String[7];
+    private static final String[] QUICK_SIZES = {"800×480", "1000×600", "1440×900"};
+    private static final String[] QUICK_NAMES = {"原生大字", "更多空间", "可调缩放"};
 
     private final StatusHudView view;
     private final int touchSlop;
@@ -31,28 +36,23 @@ final class AppMenu {
     private final RectF settingsRow = new RectF();
     private final RectF hudRow = new RectF();
     private final RectF mirrorRow = new RectF();
+    private final RectF desktopRow = new RectF();
+    private final RectF closeDesktopRect = new RectF();
+    private final RectF desktopTouchRect = new RectF();
+    private final RectF touchTrack = new RectF();
     private final RectF backRect = new RectF();
-    private final RectF lightRect = new RectF();
-    private final RectF autoHideRect = new RectF();
-    private final RectF clockDateRect = new RectF();
-    private final RectF clockHourRect = new RectF();
-    private final RectF clockMinuteRect = new RectF();
-    private final RectF clockSecondRect = new RectF();
-    private final RectF bootRect = new RectF();
-    private final RectF hudRect = new RectF();
-    private final RectF wifiRect = new RectF();
+    private final SettingsPane settings = new SettingsPane();
+    private Runnable settingsBack;
+    private boolean settingsMoved;
+    private SettingsPane.Action settingsPress = SettingsPane.Action.NONE;
     private final RectF settingsPanel = new RectF();
-    private final RectF settingsViewport = new RectF();
-    private final RectF bgRow = new RectF();
     private final RectF[] slotRects = new RectF[] {
             new RectF(), new RectF(), new RectF(), new RectF()
     };
     private final RectF opacityTrack = new RectF();
     private final RectF opacityKnob = new RectF();
     private final Paint dash = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint scrollBar = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final DashPathEffect dashEffect = new DashPathEffect(new float[] {8f, 6f}, 0);
-    private final OverScroller scroller;
 
     private int page = PAGE_HUD;
     private float offset;
@@ -67,20 +67,15 @@ final class AppMenu {
     private boolean light;
     private boolean pageCapture;
     private boolean slidingOpacity;
-    private boolean settingsScrolling;
     private boolean longFired;
     private int pressSlot = -1;
     private long lastAnimMs;
     private long lastOpenMs;
-    private float settingsScroll;
-    private float settingsContentH;
-    private float settingsDragStart;
     private final int maxFling;
     private VelocityTracker velocity;
 
     AppMenu(StatusHudView view) {
         this.view = view;
-        scroller = new OverScroller(view.getContext());
         ViewConfiguration vc = ViewConfiguration.get(view.getContext());
         touchSlop = vc.getScaledTouchSlop();
         minFling = vc.getScaledMinimumFlingVelocity();
@@ -107,19 +102,21 @@ final class AppMenu {
     };
 
     boolean blocksHud() {
-        return page == PAGE_SETTINGS || page == PAGE_BG || dragging || offset > 1f;
+        return page != PAGE_HUD || dragging || offset > 1f || target > 1f;
+    }
+
+    boolean settingsVisible() {
+        return page == PAGE_SETTINGS || page == PAGE_BG;
     }
 
     void close() {
+        settingsBack = null;
         page = PAGE_HUD;
         tracking = false;
         dragging = false;
         pageCapture = false;
         slidingOpacity = false;
-        settingsScrolling = false;
         pressSlot = -1;
-        settingsScroll = 0;
-        scroller.forceFinished(true);
         view.removeCallbacks(longDelete);
         recycleVelocity();
         animateTo(0);
@@ -130,17 +127,17 @@ final class AppMenu {
         if (dragging || tracking) {
             return;
         }
+        if (page == PAGE_DESKTOP) {
+            close();
+            return;
+        }
         if (page == PAGE_BG) {
             page = PAGE_SETTINGS;
             view.invalidate();
             return;
         }
         if (page == PAGE_SETTINGS) {
-            page = PAGE_HUD;
-            settingsScroll = 0;
-            settingsScrolling = false;
-            scroller.forceFinished(true);
-            view.invalidate();
+            exitSettings();
             return;
         }
         boolean open = offset > 1f || target > 1f;
@@ -181,20 +178,19 @@ final class AppMenu {
                 more = true;
             }
         }
-        if (page == PAGE_SETTINGS && scroller.computeScrollOffset()) {
-            settingsScroll = clampSettingsScroll(scroller.getCurrY());
-            more = true;
-        }
         return more;
     }
 
     void draw(Canvas canvas, int w, int h, boolean lightTheme) {
         light = lightTheme;
         drawerW = Math.min(dp(208), w * 0.4f);
-        if (page == PAGE_BG) {
+        if (page == PAGE_DESKTOP && !BridgeService.STATE.virtualDesktop) page = PAGE_HUD;
+        if (page == PAGE_DESKTOP) {
+            drawDesktop(canvas, w, h);
+        } else if (page == PAGE_BG) {
             drawBgSettings(canvas, w, h);
         } else if (page == PAGE_SETTINGS) {
-            drawSettings(canvas, w, h);
+            settings.draw(canvas, w, h, lightTheme);
         }
         float shown = Math.max(0f, Math.min(drawerW, offset));
         if (shown < 0.5f) {
@@ -220,14 +216,22 @@ final class AppMenu {
         canvas.drawText("系统设置", settingsRow.left + dp(14), settingsRow.top + dp(32), text);
         dim.setColor(colDim());
         dim.setTextSize(dp(11));
-        canvas.drawText("外观 / 时间 / 自启 / 背景", settingsRow.left + dp(14), settingsRow.top + dp(46), dim);
+        canvas.drawText(BridgeService.STATE.desktopActive ? "关闭扩展屏 / 外观 / 时间" : "外观 / 时间 / 自启 / 背景",
+                settingsRow.left + dp(14), settingsRow.top + dp(46), dim);
         drawChevron(canvas, settingsRow.right - dp(18), settingsRow.centerY(), dp(8), colDim(), false);
 
         boolean mirroring = BridgeService.STATE.screenMirror;
-        hudRow.set(drawerRect.left + dp(10), dp(118), drawerRect.right - dp(10), dp(180));
-        mirrorRow.set(drawerRect.left + dp(10), dp(190), drawerRect.right - dp(10), dp(252));
-        drawModeRow(canvas, hudRow, "状态监视", "CPU / GPU 占用", !mirroring);
-        drawModeRow(canvas, mirrorRow, "屏幕镜像", "投电脑画面", mirroring);
+        boolean extended = BridgeService.STATE.virtualDesktop;
+        float l = drawerRect.left + dp(10), r = drawerRect.right - dp(10);
+        hudRow.set(l, dp(115), r, dp(169));
+        mirrorRow.set(l, dp(175), r, dp(229));
+        desktopRow.set(l, dp(235), r, dp(289));
+        drawModeRow(canvas, hudRow, "状态监视", "电脑硬件与读写速度", !mirroring);
+        drawModeRow(canvas, mirrorRow, "屏幕镜像", "同步现有显示器", mirroring && !extended);
+        String desktopHint = BridgeService.STATE.desktopActive ? "已保留 · 点按返回" : "独立虚拟屏 · 放置窗口";
+        drawModeRow(canvas, desktopRow, "扩展桌面",
+                extended ? "触控 / 分辨率 / 缩放" : desktopHint, extended);
+        if (extended) drawChevron(canvas, r - dp(18), desktopRow.centerY(), dp(7), colText(), false);
 
         String ver = formatVersion(BridgeService.STATE.apkVersion);
         dim.setColor(colDim());
@@ -236,147 +240,189 @@ final class AppMenu {
         canvas.drawText(ver, drawerRect.centerX() - vw / 2f, h - dp(18), dim);
     }
 
-    private void drawSettings(Canvas canvas, int w, int h) {
-        scrim.setColor(0xCC000000);
-        canvas.drawRect(0, 0, w, h, scrim);
-        float p = dp(10);
-        settingsPanel.set(p, p, w - p, h - p);
-        applyPanelColor();
-        canvas.drawRoundRect(settingsPanel, dp(16), dp(16), panel);
+    private void drawCloseDesktop(Canvas c, RectF rect, float right, float top) {
+        rect.set(right - dp(112), top, right, top + dp(46));
+        card.setColor(light ? 0xFFFFE2E2 : 0xFF482635);
+        c.drawRoundRect(rect, dp(11), dp(11), card);
+        text.setColor(light ? 0xFFA32137 : 0xFFFFABB5);
+        text.setTextSize(dp(15));
+        centerText(c, "关闭扩展屏", rect.centerX(), rect.centerY() + dp(5), text);
+    }
 
-        backRect.set(settingsPanel.left, settingsPanel.top, settingsPanel.left + dp(88),
-                settingsPanel.top + dp(48));
+    private boolean tappedDesktop(RectF rect, float x, float y) {
+        return BridgeService.STATE.desktopActive && rect.contains(downX, downY)
+                && rect.contains(x, y) && Math.abs(x - downX) <= touchSlop
+                && Math.abs(y - downY) <= touchSlop;
+    }
+
+    private void drawDesktop(Canvas c, int w, int h) {
+        BridgeState s = BridgeService.STATE;
+        org.json.JSONObject cfg = s.desktopOptions;
+        float left = dp(24), right = w - left;
+        int accent = light ? 0xFF006D55 : 0xFF53E3AC;
+        c.drawColor(light ? 0xFFF7F8FB : 0xFF10192B);
+        backRect.set(dp(6), dp(4), dp(98), dp(56));
+        drawChevron(c, dp(28), dp(30), dp(7), colText(), true);
         text.setColor(colText());
         text.setTextSize(dp(16));
-        drawChevron(canvas, backRect.left + dp(22), backRect.centerY(), dp(9), colText(), true);
-        canvas.drawText("返回", backRect.left + dp(34), backRect.top + dp(30), text);
-
-        String title = "系统设置";
-        text.setTextSize(dp(18));
-        float tw = text.measureText(title);
-        canvas.drawText(title, settingsPanel.centerX() - tw / 2f, settingsPanel.top + dp(30), text);
-
-        settingsViewport.set(settingsPanel.left, settingsPanel.top + dp(48),
-                settingsPanel.right, settingsPanel.bottom - dp(8));
-        settingsContentH = layoutSettings(null, false);
-        settingsScroll = clampSettingsScroll(settingsScroll);
-
-        canvas.save();
-        canvas.clipRect(settingsViewport);
-        layoutSettings(canvas, true);
-        canvas.restore();
-        drawSettingsScrollBar(canvas);
-    }
-
-    private float layoutSettings(Canvas canvas, boolean draw) {
-        float y = settingsViewport.top - (draw ? settingsScroll : 0);
-        float start = y;
-        float left = settingsPanel.left + dp(18);
-        float right = settingsPanel.right - dp(18);
-        BridgeState s = BridgeService.STATE;
-
-        y = drawSettingLabel(canvas, draw, "外观", y);
-        y = drawSwitchRow(canvas, draw, "浅色", y, lightRect, light);
-        y = drawSettingHint(canvas, draw, "与电脑上位机的「浅色」开关同步。", y);
-
-        y = drawSettingLabel(canvas, draw, "静音按钮", y);
-        y = drawSwitchRow(canvas, draw, "自动隐藏", y, autoHideRect, s.autoHideMute);
-        y = drawSettingHint(canvas, draw, "开启后空闲会隐藏，点屏幕可再次呼出。", y);
-
-        y = drawSettingLabel(canvas, draw, "时间", y);
-        y = drawSwitchRow(canvas, draw, "日期", y, clockDateRect, s.clockDate);
-        y = drawSwitchRow(canvas, draw, "时", y, clockHourRect, s.clockHour);
-        y = drawSwitchRow(canvas, draw, "分", y, clockMinuteRect, s.clockMinute);
-        y = drawSwitchRow(canvas, draw, "秒", y, clockSecondRect, s.clockSecond);
-        y = drawSettingHint(canvas, draw, "右上角逐项开关，全关则不显示。", y);
-
-        y = drawSettingLabel(canvas, draw, "开机自启动", y);
-        y = drawSwitchRow(canvas, draw, "开机进入本应用", y, bootRect, s.bootStart);
-        y = drawSettingHint(canvas, draw, "开启后音箱开机自动进入本应用。", y);
-
-        y = drawSettingLabel(canvas, draw, "桥接画面", y);
-        y = drawSwitchRow(canvas, draw, "后台运行", y, hudRect, s.uiHidden);
-        y = drawSettingHint(canvas, draw, "后台后屏幕还给小爱，音频仍在跑。点图标可再打开。", y);
-
-        y = drawSettingLabel(canvas, draw, "WiFi 配对", y);
-        y = drawSwitchRow(canvas, draw, "配对模式", y, wifiRect, BridgeService.isWifiPairing());
-        y = drawSettingHint(canvas, draw, wifiHint(), y);
-
-
-        bgRow.set(left, y + dp(8), right, y + dp(54));
-        if (draw) {
-            card.setColor(colCard());
-            canvas.drawRoundRect(bgRow, dp(12), dp(12), card);
-            text.setTextSize(dp(16));
-            text.setColor(colText());
-            canvas.drawText("监视页背景", bgRow.left + dp(14), bgRow.top + dp(20), text);
-            dim.setColor(colDim());
-            dim.setTextSize(dp(11));
-            canvas.drawText("自定义图片 / 元素透明度", bgRow.left + dp(14), bgRow.top + dp(36), dim);
-            drawChevron(canvas, bgRow.right - dp(18), bgRow.centerY(), dp(8), colDim(), false);
-        }
-        return bgRow.bottom + dp(16) - start;
-    }
-
-    /** WiFi 配对那一行下面的说明：直接显示电脑要填的 IP 和配对码。 */
-    private String wifiHint() {
-        String ip = BridgeService.wifiIp();
-        if (BridgeService.isWifiPairing()) {
-            return (ip.isEmpty() ? "音箱未连上局域网" : ip) + " · 配对码 " + BridgeService.wifiPairCode();
-        }
-        if (BridgeService.STATE.wifiPaired) {
-            return (ip.isEmpty() ? "已配对过" : ip) + " · 已配对，上位机可直接连接";
-        }
-        return "开启后用上位机的 WiFi 模式扫描，或在电脑上手动填 IP 与配对码。";
-    }
-
-    private float drawSettingLabel(Canvas canvas, boolean draw, String title, float y) {
-        if (draw) {
-            dim.setColor(colDim());
-            dim.setTextSize(dp(13));
-            canvas.drawText(title, settingsPanel.left + dp(18), y + dp(16), dim);
-        }
-        return y + dp(22);
-    }
-
-    private float drawSettingHint(Canvas canvas, boolean draw, String hint, float y) {
-        if (draw) {
-            dim.setColor(colDim());
-            dim.setTextSize(dp(12));
-            canvas.drawText(hint, settingsPanel.left + dp(18), y + dp(14), dim);
-        }
-        return y + dp(24);
-    }
-
-    private float drawSwitchRow(Canvas canvas, boolean draw, String caption, float y,
-            RectF row, boolean on) {
-        float h = dp(40);
-        float left = settingsPanel.left + dp(18);
-        float right = settingsPanel.right - dp(18);
-        row.set(left, y, right, y + h);
-        if (draw) {
-            text.setTextSize(dp(16));
-            text.setColor(colText());
-            canvas.drawText(caption, left, y + h * 0.64f, text);
-            HudSwitch.draw(canvas, row, on, light, dp(1), card, dim);
-            text.setColor(colText());
-        }
-        return y + h + dp(2);
-    }
-
-    private void drawSettingsScrollBar(Canvas canvas) {
-        float viewH = settingsViewport.height();
-        if (settingsContentH <= viewH + 1f) {
+        c.drawText("返回", dp(42), dp(36), text);
+        text.setTextSize(dp(19));
+        c.drawText("扩展屏设置", dp(105), dp(37), text);
+        drawCloseDesktop(c, closeDesktopRect, right, dp(6));
+        desktopTouchRect.set(right - dp(270), dp(6), right - dp(124), dp(52));
+        card.setColor(colCard());
+        c.drawRoundRect(desktopTouchRect, dp(11), dp(11), card);
+        text.setColor(colText());
+        text.setTextSize(dp(14));
+        String touchLabel = s.desktopTouchEnabled && s.desktopTouchSession == 0
+                ? "触控待连接" : "桌面触控";
+        c.drawText(touchLabel, desktopTouchRect.left + dp(11), dp(34), text);
+        touchTrack.set(desktopTouchRect);
+        touchTrack.right -= dp(11);
+        HudSwitch.draw(c, touchTrack, s.desktopTouchEnabled, light, dp(1), card, text);
+        java.util.Arrays.fill(desktopValues, "");
+        dim.setTextSize(dp(13));
+        dim.setColor(colDim());
+        if (cfg == null) {
+            centerText(c, s.mirrorTitle.isEmpty() ? "正在获取 Windows 显示设置…" : s.mirrorTitle,
+                       w / 2f, h / 2f, dim);
             return;
         }
-        float track = viewH;
-        float thumb = Math.max(dp(28), track * track / settingsContentH);
-        float max = settingsContentH - viewH;
-        float t = max <= 0 ? 0 : settingsScroll / max;
-        float top = settingsViewport.top + (track - thumb) * t;
-        float right = settingsViewport.right - dp(4);
-        scrollBar.setColor(light ? 0x668FA0BE : 0x88E8EEF8);
-        canvas.drawRoundRect(right - dp(4), top, right, top + thumb, dp(2), dp(2), scrollBar);
+        String size = cfg.optString("size");
+        org.json.JSONArray sizes = cfg.optJSONArray("sizes");
+        org.json.JSONArray scales = cfg.optJSONArray("scales");
+        float tile = (right - left - dp(16)) / 3;
+        for (int i = 0; i < QUICK_SIZES.length; i++) {
+            float x = left + i * (tile + dp(8));
+            RectF r = desktopButtons[i];
+            r.set(x, dp(57), x + tile, dp(116));
+            boolean selected = QUICK_SIZES[i].equals(size);
+            boolean available = indexOf(sizes, QUICK_SIZES[i]) >= 0;
+            if (available) desktopValues[i] = QUICK_SIZES[i];
+            card.setColor(selected ? (light ? 0xFFD7F6E7 : 0xFF163E38) : colCard());
+            c.drawRoundRect(r, dp(12), dp(12), card);
+            if (selected) {
+                stroke.setColor(accent);
+                stroke.setStrokeWidth(dp(1.3f));
+                c.drawRoundRect(r, dp(12), dp(12), stroke);
+            }
+            text.setTextSize(dp(16));
+            text.setColor(selected ? accent : (available ? colText() : colDim()));
+            centerText(c, QUICK_NAMES[i], r.centerX(), r.top + dp(24), text);
+            dim.setColor(selected ? accent : colDim());
+            centerText(c, available ? QUICK_SIZES[i] : "此电脑不支持", r.centerX(), r.top + dp(46), dim);
+        }
+        drawDesktopRow(c, left, right, dp(130), "分辨率", sizes, size, 3);
+        drawDesktopRow(c, left, right, dp(194), "文字和应用缩放", scales, cfg.optString("scale"), 5);
+        String hint = cfg.optString("note", "");
+        if (s.desktopRequest != null || cfg.optBoolean("busy")) hint = "正在应用…";
+        else if (hint.isEmpty()) {
+            if (scales == null || scales.length() == 0) hint = "请在 Windows 显示设置中检查自定义缩放。";
+            else if (scales.length() == 1) hint = "此分辨率只支持 100%。想调整比例，请选「可调缩放」。";
+            else hint = "切换分辨率时默认使用最大缩放，调整后自动保存。";
+        }
+        dim.setColor(colDim());
+        centerText(c, hint, w / 2f, dp(285), dim);
+    }
+
+    private static int indexOf(org.json.JSONArray values, String value) {
+        if (values != null) for (int i = 0; i < values.length(); i++) {
+            if (value.equals(values.optString(i))) return i;
+        }
+        return -1;
+    }
+
+    private void drawDesktopRow(Canvas c, float left, float right, float y, String title,
+                                org.json.JSONArray values, String value, int id) {
+        card.setColor(colCard());
+        c.drawRoundRect(left, y, right, y + dp(56), dp(12), dp(12), card);
+        text.setColor(colText());
+        text.setTextSize(dp(16));
+        c.drawText(title, left + dp(15), y + dp(34), text);
+        text.setTextSize(dp(20));
+        centerText(c, value.isEmpty() ? "系统管理" : value, right - dp(133), y + dp(35), text);
+        int pos = indexOf(values, value);
+        for (int i = 0; i < 2; i++) {
+            int n = pos + (i == 0 ? -1 : 1);
+            RectF b = desktopButtons[id+i];
+            float x = right - dp(i == 0 ? 230 : 36);
+            b.set(x - dp(32), y, x + dp(32), y + dp(56));
+            boolean ok = pos >= 0 && n >= 0 && n < values.length();
+            if (ok) desktopValues[id+i] = values.optString(n);
+            card.setColor(ok ? (light ? 0xFFD5E2F0 : 0xFF2A3D5E) : (light ? 0xFFDEE5EF : 0xFF202D44));
+            c.drawCircle(x, b.centerY(), dp(19), card);
+            drawChevron(c, x, b.centerY(), dp(6), ok ? colText() : colDim(), i == 0);
+        }
+    }
+
+    private static void centerText(Canvas c, String label, float x, float baseline, Paint paint) {
+        c.drawText(label, x - paint.measureText(label) * .5f, baseline, paint);
+    }
+
+    private void tapDesktop(float x, float y) {
+        BridgeState s = BridgeService.STATE;
+        org.json.JSONObject cfg = s.desktopOptions;
+        if (!s.desktopActive || cfg == null || cfg.optBoolean("busy")) return;
+        long now = SystemClock.elapsedRealtime();
+        org.json.JSONObject last = s.desktopRequest;
+        if (last != null && now - last.optLong("id") < 4000) return;
+        for (int i = 0; i < desktopButtons.length; i++) {
+            if (!desktopButtons[i].contains(x, y) || desktopValues[i] == null || desktopValues[i].isEmpty()) continue;
+            try {
+                synchronized (s) {
+                    if (!s.desktopActive || s.desktopOptions != cfg) return;
+                    s.desktopRequest = new org.json.JSONObject().put("id", now)
+                            .put("field", i < 5 ? "size" : "scale").put("value", desktopValues[i]);
+                    s.flushStatus = true;
+                }
+                view.invalidate();
+            } catch (org.json.JSONException ignored) {}
+            return;
+        }
+    }
+
+    private void exitSettings() {
+        Runnable back = settingsBack;
+        settingsBack = null;
+        page = PAGE_HUD;
+        view.invalidate();
+        if (back != null) back.run();
+    }
+
+    private void tapSettings(float x, float y) {
+        BridgeState s = BridgeService.STATE;
+        android.content.Context ctx = view.getContext();
+        switch (settings.tap(x, y, settingsPress)) {
+            case BACK: exitSettings(); break;
+            case THEME: setLight(!light); break;
+            case BACKGROUND: openBgSettings(); break;
+            case OPEN_DESKTOP:
+                if (s.clientConnected && !s.desktopActive) {
+                    close();
+                    BridgeService.setDisplayMode(ctx,true,true);
+                }
+                break;
+            case CLOSE_DESKTOP:
+                if (s.desktopActive) {
+                    BridgeService.closeDesktop(ctx);
+                    close();
+                }
+                break;
+            case DATE: BridgeService.setClockDate(ctx, !s.clockDate); break;
+            case HOUR: BridgeService.setClockHour(ctx, !s.clockHour); break;
+            case MINUTE: BridgeService.setClockMinute(ctx, !s.clockMinute); break;
+            case SECOND: BridgeService.setClockSecond(ctx, !s.clockSecond); break;
+            case AUTO_HIDE: setAutoHideMute(!s.autoHideMute); break;
+            case METER:
+                s.playMeter = !s.playMeter;
+                DisplayPrefs.setPlayMeter(ctx, s.playMeter);
+                break;
+            case WIFI: BridgeService.setWifiPairing(ctx, !BridgeService.isWifiPairing()); break;
+            case START: setBootStart(!s.bootStart); break;
+            case HIDE: BridgeService.setUiHidden(ctx, !s.uiHidden); break;
+            default: break;
+        }
+        view.invalidate();
     }
 
     private void drawBgSettings(Canvas canvas, int w, int h) {
@@ -531,16 +577,13 @@ final class AppMenu {
         animating = false;
         pageCapture = false;
         slidingOpacity = false;
-        settingsScrolling = false;
         longFired = false;
         pressSlot = -1;
         view.removeCallbacks(longDelete);
         obtainVelocity().addMovement(event);
         drawerW = drawerWidth(w);
-        if (page == PAGE_SETTINGS) {
-            scroller.forceFinished(true);
-            settingsDragStart = settingsScroll;
-        }
+        settingsMoved = false;
+        settingsPress = page == PAGE_SETTINGS ? settings.actionAt(x, y) : SettingsPane.Action.NONE;
         if (page == PAGE_BG && hitOpacity(x, y)) {
             pageCapture = true;
             slidingOpacity = true;
@@ -572,20 +615,9 @@ final class AppMenu {
         float dx = downX - x;
         float adx = Math.abs(dx);
         float ady = Math.abs(y - downY);
-        if (page == PAGE_SETTINGS) {
-            if (!settingsScrolling && !dragging) {
-                if (adx < touchSlop && ady < touchSlop) {
-                    return true;
-                }
-                if (ady > adx) {
-                    settingsScrolling = true;
-                }
-            }
-            if (settingsScrolling) {
-                settingsScroll = clampSettingsScroll(settingsDragStart - (y - downY));
-                view.invalidate();
-                return true;
-            }
+        if (page == PAGE_SETTINGS && offset <= 1f) {
+            if (Math.max(adx, ady) > touchSlop) settingsMoved = true;
+            return true;
         }
         if (!dragging) {
             if (adx < touchSlop && ady < touchSlop) {
@@ -595,7 +627,7 @@ final class AppMenu {
                 view.removeCallbacks(longDelete);
                 pressSlot = -1;
             }
-            if (page == PAGE_SETTINGS || page == PAGE_BG) {
+            if (page != PAGE_HUD) {
                 if (adx < ady || adx < touchSlop) {
                     return true;
                 }
@@ -626,20 +658,6 @@ final class AppMenu {
         obtainVelocity().addMovement(event);
         obtainVelocity().computeCurrentVelocity(1000, maxFling);
         float vx = obtainVelocity().getXVelocity();
-        float vy = obtainVelocity().getYVelocity();
-        boolean wasSettingsScroll = settingsScrolling;
-        if (wasSettingsScroll) {
-            recycleVelocity();
-            settingsScrolling = false;
-            tracking = false;
-            dragging = false;
-            if (Math.abs(vy) > minFling) {
-                scroller.fling(0, Math.round(settingsScroll), 0, Math.round(-vy),
-                        0, 0, 0, Math.round(maxSettingsScroll()));
-                view.postInvalidateOnAnimation();
-            }
-            return true;
-        }
         recycleVelocity();
         boolean wasDrag = dragging;
         dragging = false;
@@ -651,11 +669,18 @@ final class AppMenu {
         }
         if (offset > 1f) {
             if (settingsRow.contains(x, y)) {
-                openSettings();
+                openSettings(null);
                 return true;
             }
             if (hudRow.contains(x, y)) {
                 setMirror(false);
+                return true;
+            }
+            if (desktopRow.contains(x, y)) {
+                if (BridgeService.STATE.virtualDesktop) page = PAGE_DESKTOP;
+                else BridgeService.setDisplayMode(view.getContext(), true, true);
+                animateTo(0);
+                view.invalidate();
                 return true;
             }
             if (mirrorRow.contains(x, y)) {
@@ -670,59 +695,23 @@ final class AppMenu {
             view.invalidate();
             return true;
         }
+        if (page == PAGE_DESKTOP) {
+            if (backRect.contains(x, y)) close();
+            else if (tappedDesktop(desktopTouchRect, x, y)) {
+                BridgeState s = BridgeService.STATE;
+                s.desktopTouchEnabled = !s.desktopTouchEnabled;
+                DisplayPrefs.setDesktopTouchEnabled(view.getContext(), s.desktopTouchEnabled);
+                s.flushStatus = true;
+                view.invalidate();
+            } else if (tappedDesktop(closeDesktopRect, x, y)) {
+                BridgeService.closeDesktop(view.getContext());
+                close();
+            } else tapDesktop(x, y);
+            return true;
+        }
         if (page == PAGE_SETTINGS) {
-            if (backRect.contains(x, y)) {
-                page = PAGE_HUD;
-                settingsScroll = 0;
-                scroller.forceFinished(true);
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(lightRect, x, y)) {
-                setLight(!light);
-                return true;
-            }
-            if (hitSetting(autoHideRect, x, y)) {
-                setAutoHideMute(!BridgeService.STATE.autoHideMute);
-                return true;
-            }
-            if (hitSetting(clockDateRect, x, y)) {
-                BridgeService.setClockDate(view.getContext(), !BridgeService.STATE.clockDate);
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(clockHourRect, x, y)) {
-                BridgeService.setClockHour(view.getContext(), !BridgeService.STATE.clockHour);
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(clockMinuteRect, x, y)) {
-                BridgeService.setClockMinute(view.getContext(), !BridgeService.STATE.clockMinute);
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(clockSecondRect, x, y)) {
-                BridgeService.setClockSecond(view.getContext(), !BridgeService.STATE.clockSecond);
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(bootRect, x, y)) {
-                setBootStart(!BridgeService.STATE.bootStart);
-                return true;
-            }
-            if (hitSetting(hudRect, x, y)) {
-                BridgeService.setUiHidden(view.getContext(), !BridgeService.STATE.uiHidden);
-                return true;
-            }
-            if (hitSetting(wifiRect, x, y)) {
-                BridgeService.setWifiPairing(view.getContext(), !BridgeService.isWifiPairing());
-                view.invalidate();
-                return true;
-            }
-            if (hitSetting(bgRow, x, y)) {
-                openBgSettings();
-                return true;
-            }
+            if (!settingsMoved && Math.abs(x-downX) <= touchSlop && Math.abs(y-downY) <= touchSlop)
+                tapSettings(x,y);
             return true;
         }
         if (page == PAGE_BG) {
@@ -754,12 +743,10 @@ final class AppMenu {
         view.removeCallbacks(longDelete);
         pageCapture = false;
         slidingOpacity = false;
-        settingsScrolling = false;
         pressSlot = -1;
         tracking = false;
         dragging = false;
         recycleVelocity();
-        scroller.forceFinished(true);
         if (offset > 1f && offset < drawerW) {
             animateTo(offset >= drawerW * 0.4f ? drawerW : 0);
         }
@@ -799,29 +786,18 @@ final class AppMenu {
         return -1;
     }
 
-    private void openSettings() {
+    void openSettings(Runnable back) {
+        settingsBack = back;
+        settings.home();
         page = PAGE_SETTINGS;
-        settingsScroll = 0;
-        settingsScrolling = false;
-        scroller.forceFinished(true);
-        animateTo(0);
+        animating = false;
+        offset = target = 0;
         view.invalidate();
     }
 
-    private boolean hitSetting(RectF rect, float x, float y) {
-        return settingsViewport.contains(x, y) && rect.contains(x, y);
-    }
-
-    private float maxSettingsScroll() {
-        return Math.max(0f, settingsContentH - settingsViewport.height());
-    }
-
-    private float clampSettingsScroll(float value) {
-        return clamp(value, 0f, maxSettingsScroll());
-    }
-
     private void setMirror(boolean on) {
-        BridgeService.setScreenMirror(view.getContext(), on);
+        page = PAGE_HUD;
+        BridgeService.setDisplayMode(view.getContext(), on, false);
         animateTo(0);
         view.invalidate();
     }
@@ -840,10 +816,10 @@ final class AppMenu {
         }
         text.setTextSize(dp(16));
         text.setColor(selected ? 0xFF3DDC97 : colText());
-        canvas.drawText(title, rect.left + dp(14), rect.top + dp(32), text);
+        canvas.drawText(title, rect.left + dp(14), rect.top + dp(23), text);
         dim.setColor(selected ? 0xFF3DDC97 : colDim());
         dim.setTextSize(dp(11));
-        canvas.drawText(hint, rect.left + dp(14), rect.top + dp(50), dim);
+        canvas.drawText(hint, rect.left + dp(14), rect.top + dp(42), dim);
         text.setColor(colText());
     }
 

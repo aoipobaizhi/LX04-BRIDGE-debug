@@ -5,7 +5,7 @@ import Lx04 1.0
 
 ApplicationWindow {
     id: win
-    visible: true
+    visible: false
     title: "LX04 PC Bridge"
     width: 800
     height: 600
@@ -15,6 +15,8 @@ ApplicationWindow {
     color: chrome
     property bool navOpen: true
     property int uptimeSec: 0
+    readonly property bool linkActive: host.connected
+    onLinkActiveChanged: uptimeSec = 0
     property var logLines: []
     property int logFilterIndex: 0
     property int scrollTick: 0
@@ -35,7 +37,7 @@ ApplicationWindow {
         // lucide-static 1.54.0: house, music, monitor, settings, file-text, info.
         { title: "总览", sub: "连接状态与诊断", glyph: "\ue0f5" },
         { title: "音频", sub: "麦克风与扬声器", glyph: "\ue122" },
-        { title: "屏幕", sub: "800 × 480", glyph: "\ue11d" },
+        { title: "屏幕", sub: "LX04   ·   800 × 480   ·   " + (host.connected ? (host.uiHidden ? "后台运行" : "已连接") : "未连接"), glyph: "\ue11d" },
         { title: "设置", sub: "监控与系统", glyph: "\ue154" },
         { title: "日志", sub: "调试信息", glyph: "\ue0cc" },
         { title: "关于", sub: "LX04 PC Bridge", glyph: "\ue0f9" }
@@ -89,7 +91,7 @@ ApplicationWindow {
     }
     Timer {
         interval: 2000
-        running: pages.currentIndex === 2
+        running: win.visible && pages.currentIndex === 2
         repeat: true
         triggeredOnStart: true
         onTriggered: { host.refreshStats(); previewBox.tick() }
@@ -223,6 +225,87 @@ ApplicationWindow {
         }
     }
 
+
+    component ScreenButton: AbstractButton {
+        id: mode
+        property int symbol: -1
+        property bool selected: false
+        property bool tab: false
+        property bool showIcon: symbol >= 0 && width > 118
+        property color accentInk: win.dark ? "#73C4FF" : "#0064B1"
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        Layout.minimumWidth: 0
+        implicitHeight: tab ? 36 : (symbol < 0 ? 34 : 56)
+        hoverEnabled: true
+        Accessible.name: text
+        opacity: enabled ? 1 : .55
+        background: Rectangle {
+            radius: 7
+            color: mode.down ? win.sel : mode.tab ? (mode.hovered ? win.hover : "transparent")
+                   : mode.selected ? (win.dark ? "#183950" : "#EAF5FF")
+                   : mode.hovered ? win.hover : win.surface
+            border.color: mode.visualFocus || (mode.selected && !mode.tab) ? mode.accentInk
+                        : mode.tab ? "transparent" : win.stroke
+            Rectangle {
+                visible: mode.tab && mode.selected
+                anchors.bottom: parent.bottom
+                anchors.horizontalCenter: parent.horizontalCenter
+                height: 3
+                radius: 2
+                width: Math.min(parent.width - 8, caption.implicitWidth)
+                color: mode.accentInk
+            }
+        }
+        contentItem: Item {
+            readonly property color ink: mode.selected ? mode.accentInk : win.ink
+            Row {
+                anchors.centerIn: parent
+                spacing: 9
+                Item {
+                    id: sketch
+                    width: 25; height: 22
+                    visible: mode.showIcon
+                    property color tint: mode.selected ? mode.accentInk : win.muted
+                    Rectangle {
+                        x: 1; y: 2; width: mode.symbol === 2 ? 13 : 22; height: 15; radius: 3
+                        color: "transparent"; border.color: sketch.tint; border.width: 1.5
+                    }
+                    Rectangle { visible: mode.symbol === 1; x: 8; y: 7; width: 17; height: 13; radius: 2; border.color: sketch.tint; color: mode.background.color }
+                    Rectangle { visible: mode.symbol === 2; x: 16; y: 5; width: 9; height: 12; radius: 2; border.color: sketch.tint; color: "transparent" }
+                    Repeater {
+                        model: mode.symbol === 0 ? [5, 9, 7] : []
+                        Rectangle { width: 3; height: modelData; x: 6 + index * 5; y: 14-height; radius: 1; color: sketch.tint }
+                    }
+                    Rectangle { visible: mode.symbol !== 1; x: 7; y: 19; width: 10; height: 1.5; color: sketch.tint }
+                }
+                Text {
+                    id: caption
+                    height: 22; verticalAlignment: Text.AlignVCenter
+                    font.pixelSize: mode.symbol >= 0 ? 14 : 13
+                    font.weight: mode.selected ? Font.DemiBold : Font.Normal
+                    color: mode.selected ? mode.accentInk : win.ink
+                    text: mode.text
+                }
+            }
+        }
+    }
+
+    component ScreenNote: Label {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        wrapMode: Text.Wrap
+        textFormat: Text.PlainText
+        color: win.muted
+        font.pixelSize: 12
+        lineHeight: 1.12
+    }
+
+    component FieldName: Label {
+        color: win.ink
+        font.pixelSize: 13
+        Layout.preferredWidth: 78
+    }
     component GroupCard: Rectangle {
         id: card
         default property alias extra: body.data
@@ -298,7 +381,8 @@ ApplicationWindow {
             id: nav
             objectName: "navPane"
             Layout.fillHeight: true
-            Layout.preferredWidth: win.navOpen ? 200 : 52
+            // Reserve room for the four quality choices and their live readings.
+            Layout.preferredWidth: win.navOpen ? Math.min(200, Math.max(136, win.width - 424)) : 52
             color: win.chrome
             clip: true
 
@@ -362,7 +446,8 @@ ApplicationWindow {
                         visible: win.navOpen
                         Label { text: host.connected ? "已连接" : "未连接"; color: win.ink }
                         Label {
-                            text: host.connected ? (host.transportIndex > 0 ? "LX04 · WiFi" : "LX04 · USB / ADB") : "请连接 LX04"
+                            text: host.connected ? (host.transportIndex > 0 ? "LX04 · WiFi" :
+                                  (nav.width < 150 ? "USB / ADB" : "LX04 · USB / ADB")) : "请连接 LX04"
                             color: win.muted
                             font.pixelSize: 11
                             wrapMode: Text.NoWrap
@@ -431,14 +516,19 @@ ApplicationWindow {
                                                 color: host.connected ? win.ok : (host.headline === "连接失败" ? win.err : win.warn)
                                             }
                                             Label {
-                                                text: host.connected ? "已连接" : (host.headline === "连接失败" ? "连接失败" : "未连接")
+                                                text: host.disconnecting ? "正在断开…" : host.connected ? "已连接" :
+                                                      host.waitingToReconnect ? "等待自动重连" : host.connecting ? "正在连接…" :
+                                                      host.headline === "连接失败" ? "连接失败" : "未连接"
                                                 font.bold: true
                                                 font.pixelSize: 18
                                                 color: win.ink
                                             }
                                         }
                                         Label {
-                                            text: host.connected ? (host.transportIndex > 0 ? "LX04 · WiFi" : "LX04 · USB / ADB") : (host.headline === "连接失败" ? "无法连接到 LX04。" : "请连接 LX04 设备后开始使用")
+                                            text: host.connected ? (host.transportIndex > 0 ? "LX04 · WiFi" : "LX04 · USB / ADB") :
+                                                  host.waitingToReconnect ? "30 秒后自动重试，也可立即重试或停止重连。" :
+                                                  host.disconnecting ? "正在释放连接和音频设备。" : host.connecting ? "正在连接音箱。" :
+                                                  host.headline === "连接失败" ? "无法连接到 LX04。" : "请连接 LX04 设备后开始使用"
                                             wrapMode: Text.Wrap
                                             color: win.ink
                                             Layout.fillWidth: true
@@ -494,23 +584,18 @@ ApplicationWindow {
                                         Button { text: "刷新设备"; visible: host.transportIndex === 0; onClicked: host.refreshDevices() }
                                         Item { Layout.fillWidth: true }
                                         Button {
-                                            text: "重试"
+                                            objectName: "connectButton"
+                                            text: host.waitingToReconnect ? "立即重试" : host.headline === "连接失败" ? "重试" : "连接"
                                             highlighted: true
-                                            enabled: !host.connecting
-                                            visible: !host.connected && host.headline === "连接失败"
+                                            visible: !host.connected && !host.connecting && !host.disconnecting
+                                            enabled: host.transportIndex > 0 ? host.wifiIp.length > 0 : host.hasDevice
                                             onClicked: host.connectDevice()
                                         }
                                         Button {
-                                            text: "连接"
-                                            highlighted: true
-                                            enabled: !host.connecting
-                                            visible: !host.connected && (host.transportIndex > 0 ? host.wifiIp.length > 0 : (host.hasDevice && host.headline !== "连接失败"))
-                                            onClicked: host.connectDevice()
-                                        }
-                                        Button {
-                                            text: host.connecting ? "取消连接" : "断开连接"
-                                            highlighted: true
-                                            visible: host.connected || host.connecting
+                                            objectName: "disconnectButton"
+                                            text: host.waitingToReconnect ? "停止重连" : host.connecting ? "取消连接" : "断开连接"
+                                            highlighted: !host.waitingToReconnect
+                                            visible: !host.disconnecting && (host.connected || host.connecting || host.waitingToReconnect)
                                             onClicked: host.disconnectDevice()
                                         }
                                     }
@@ -518,7 +603,7 @@ ApplicationWindow {
 
                                 GroupCard {
                                     title: "连接方式"
-                                    enabled: !host.connecting
+                                    enabled: !host.connecting && !host.waitingToReconnect && !host.disconnecting
                                     ComboBox {
                                         id: transportBox
                                         Layout.fillWidth: true
@@ -531,7 +616,7 @@ ApplicationWindow {
                                         visible: host.transportIndex > 0
                                         text: host.transportIndex === 1
                                               ? "无线 ADB：靠音箱自己的 adb 服务走 WiFi，功能与数据线完全一样（硬件麦、小爱让麦、系统旋转都能用）。首次需要插一次线点「激活无线 ADB」；音箱重启后要再激活一次。"
-                                              : "直连模式：不走 adb，只连 17890/17891/17892 三条 TCP 口。不需要数据线，但硬件麦直采、小爱让麦、系统旋转会不可用（麦克风退回 App 采集）。"
+                                              : "直连模式：不走 adb，只连 17890/17891/17892 三条 TCP 口。不需要数据线，但硬件麦直采、小爱让麦、整机旋转受限（麦克风退回 App 采集）。"
                                         color: win.muted
                                         wrapMode: Text.Wrap
                                         Layout.fillWidth: true
@@ -614,8 +699,8 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Layout.fillHeight: true
                                         Layout.preferredWidth: 1
-                                        DiagRow { tone: host.diagAdb; label: "LX04 ADB"; note: host.diagAdb === "warn" ? "未检测到" : (host.diagAdb === "error" ? "未找到 adb" : "") }
-                                        DiagRow { tone: host.diagUsb; label: "USB 数据通道"; note: host.diagUsb === "error" ? "已断开" : (host.diagUsb === "off" ? "未检测" : "") }
+                                        DiagRow { visible: host.transportIndex !== 2; tone: host.diagAdb; label: "LX04 ADB"; note: host.diagAdb === "warn" ? "未检测到" : (host.diagAdb === "error" ? "未找到 adb" : "") }
+                                        DiagRow { tone: host.diagUsb; label: host.transportIndex === 2 ? "WiFi 直连" : (host.transportIndex === 1 ? "无线 ADB 通道" : "USB 数据通道"); note: host.diagUsb === "error" ? "已断开" : (host.diagUsb === "off" ? "未检测" : "") }
                                         DiagRow { tone: host.diagAudio; label: "音频通道"; note: host.diagAudio === "warn" ? "已关闭" : (host.diagAudio === "off" ? "未检测" : "") }
                                         DiagRow { tone: host.diagVb; label: "VB-CABLE"; note: host.diagVb === "warn" ? "未安装" : (host.diagVb === "off" ? "未检测" : "") }
                                         DiagRow { tone: host.diagHifi; label: "Hi-Fi Cable"; note: host.diagHifi === "warn" ? "未安装" : (host.diagHifi === "off" ? "未检测" : "") }
@@ -864,162 +949,391 @@ ApplicationWindow {
                         }
 
                         PageScroll {
+                            id: screenPage
+                            objectName: "screenPage"
+                            property int section: 0
+                            readonly property bool viewing: host.connected && !host.uiHidden
+                            readonly property bool retained: host.extendedDesktop || host.viewingDesktop || !!host.desktopError
+                            readonly property bool monitoring: viewing && !host.viewingDesktop && !host.mirrorRunning && host.pcStatsEnabled
+                            readonly property var bg: host.hudBackground
+                            readonly property bool canSetBg: host.connected && bg.ready && !bg.busy
+                            onSectionChanged: contentItem.contentY = 0
+
                             ColumnLayout {
-                                width: parent.width
-                                spacing: 12
-
-                                HudView {
-                                    id: previewBox
-                                    objectName: "previewBox"
+                                width: screenPage.availableWidth
+                                spacing: 10
+                                RowLayout {
                                     Layout.fillWidth: true
-                                    implicitHeight: Math.max(120, width * 480 / 800)
-                                    samples: host.hudSamples
-                                    light: host.lightTheme
+                                    spacing: 8
+                                    ScreenButton {
+                                        objectName: "showStats"
+                                        symbol: 0; text: "状态监视"
+                                        selected: screenPage.monitoring
+                                        enabled: host.connected
+                                        onClicked: { screenPage.section = 1; host.showStats() }
+                                    }
+                                    ScreenButton {
+                                        objectName: "showMirror"
+                                        symbol: 1; text: "屏幕镜像"
+                                        selected: screenPage.viewing && host.mirrorRunning && !host.viewingDesktop
+                                        enabled: host.connected
+                                        onClicked: { screenPage.section = 0; host.setMirrorEnabled(true) }
+                                    }
+                                    ScreenButton {
+                                        objectName: "viewExtendedDesktop"
+                                        symbol: 2
+                                        text: host.desktopRestoring ? "恢复中…" : host.desktopError ? "重试扩展屏" : "扩展桌面"
+                                        selected: screenPage.viewing && host.viewingDesktop && !host.desktopError
+                                        enabled: host.connected && !host.desktopRestoring
+                                        onClicked: { screenPage.section = 0; host.setExtendedDesktop(true) }
+                                    }
+                                }
+
+                                RowLayout {
+                                    spacing: 10
+                                    Layout.fillWidth: true
+                                    Rectangle {
+                                        width: 7; height: 7; radius: 4
+                                        color: host.desktopError ? "#D58A24" : host.connected ? "#16A271" : win.muted
+                                    }
+                                    ScreenNote {
+                                        objectName: "desktopStatusHint"
+                                        text: host.desktopRestoring ? "正在恢复扩展屏，可随时关闭。"
+                                            : host.desktopError ? "扩展屏异常 · " + host.desktopError
+                                            : !host.connected ? (screenPage.retained ? "扩展屏已保留，连接后可继续查看。" : "连接音箱后可切换画面。")
+                                            : host.uiHidden ? "LX04 在后台，选择上方画面即可返回。"
+                                            : host.viewingDesktop && host.mirrorRunning ? "扩展屏使用中，可用 Win + Shift + 方向键移动窗口。"
+                                            : host.viewingDesktop ? "正在连接扩展屏…"
+                                            : screenPage.retained ? "扩展屏已保留，切换画面不会关闭它。"
+                                            : host.mirrorRunning ? "正在镜像，点击「状态监视」停止投屏。"
+                                            : "选择上方画面即可在音箱显示。"
+                                    }
+                                    Button {
+                                        objectName: "closeExtendedDesktop"
+                                        text: "关闭扩展屏"
+                                        visible: screenPage.retained
+                                        onClicked: host.closeExtendedDesktop()
+                                    }
                                 }
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    Label { text: "监测磁盘"; color: win.ink }
-                                    HostCombo {
-                                        hostModel: host.diskModel
-                                        hostIndex: host.diskIndex
-                                        onActivated: (i) => host.setDiskIndex(i)
-                                    }
-                                    Switch {
-                                        text: "同步系统弹窗 实验性"
-                                        checked: host.toastMirror
-                                        onClicked: host.setToastMirror(checked)
-                                    }
-                                }
-
-                                Switch {
-                                    text: "多盘显示（最多 4 个盘，只出数字不出折线）"
-                                    checked: host.diskMulti
-                                    onClicked: host.setDiskMulti(checked)
-                                }
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    visible: host.diskMulti
-                                    Label { text: "另外 3 个盘"; color: win.ink }
-                                    HostCombo {
-                                        hostModel: host.diskSlotModel
-                                        hostIndex: host.diskSlotIndexes[0]
-                                        onActivated: (i) => host.setDiskSlotIndex(0, i)
-                                    }
-                                    HostCombo {
-                                        hostModel: host.diskSlotModel
-                                        hostIndex: host.diskSlotIndexes[1]
-                                        onActivated: (i) => host.setDiskSlotIndex(1, i)
-                                    }
-                                    HostCombo {
-                                        hostModel: host.diskSlotModel
-                                        hostIndex: host.diskSlotIndexes[2]
-                                        onActivated: (i) => host.setDiskSlotIndex(2, i)
-                                    }
+                                    spacing: 4
+                                    ScreenButton { objectName: "screenStreamTab"; tab: true; text: "投屏设置"; selected: screenPage.section === 0; onClicked: screenPage.section = 0 }
+                                    ScreenButton { objectName: "screenHudTab"; tab: true; text: "卡片与背景"; selected: screenPage.section === 1; onClicked: screenPage.section = 1 }
+                                    ScreenButton { objectName: "screenDeviceTab"; tab: true; text: "音箱显示"; selected: screenPage.section === 2; onClicked: screenPage.section = 2 }
                                 }
 
                                 GroupCard {
-                                    title: "显示"
+                                    id: desktopPanel
+                                    objectName: "desktopPanel"
+                                    property var config: host.desktopOptions
+                                    title: "扩展屏设置"
+                                    visible: screenPage.section === 0 && host.extendedDesktop && !host.desktopError && !!config.size
+                                    enabled: host.connected && !host.desktopRestoring && !config.busy
+                                    status: !host.connected ? "已保留" : config.busy ? "正在应用…" : ""
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        Button {
-                                            text: "状态监视"
-                                            highlighted: host.pcStatsEnabled && !host.mirrorRunning
-                                            onClicked: host.setPcStatsEnabled(true)
-                                        }
-                                        Button {
-                                            text: host.mirrorRunning ? "停止镜像" : "屏幕镜像"
-                                            highlighted: host.mirrorRunning
-                                            enabled: host.connected
-                                            onClicked: host.setMirrorEnabled(!host.mirrorRunning)
-                                            ToolTip.visible: hovered && !enabled
-                                            ToolTip.text: "请先连接 LX04"
+                                        FieldName { text: "分辨率" }
+                                        ComboBox {
+                                            objectName: "desktopSize"
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            model: desktopPanel.config.sizes || []
+                                            currentIndex: model.indexOf(desktopPanel.config.size)
+                                            popup.height: Math.min(200, popup.contentItem.contentHeight + popup.topPadding + popup.bottomPadding)
+                                            onActivated: (i) => host.changeDesktop("size", model[i])
                                         }
                                     }
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        Button { text: "编辑样式"; onClicked: host.openHudPreview() }
-                                        Button { text: "上传背景"; onClicked: host.uploadHudBg() }
+                                        FieldName { text: "文字和应用" }
+                                        ComboBox {
+                                            objectName: "desktopScale"
+                                            Layout.fillWidth: true
+                                            model: desktopPanel.config.scales || []
+                                            currentIndex: model.indexOf(desktopPanel.config.scale)
+                                            enabled: count > 1
+                                            displayText: count ? currentText : "系统管理"
+                                            onActivated: (i) => host.changeDesktop("scale", model[i])
+                                        }
                                     }
-                                }
-
-                                GroupCard {
-                                    title: "屏幕镜像"
                                     RowLayout {
                                         Layout.fillWidth: true
-                                        Label { text: "显示器"; color: win.ink }
+                                        Repeater {
+                                            model: ["800×480", "1000×600", "1440×900"]
+                                            ScreenButton {
+                                                visible: (desktopPanel.config.sizes || []).indexOf(modelData) >= 0
+                                                text: ["原生大字","更多空间","可调缩放"][index]
+                                                selected: desktopPanel.config.size === modelData
+                                                onClicked: host.changeDesktop("size", modelData)
+                                            }
+                                        }
+                                    }
+                                    ScreenNote {
+                                        text: desktopPanel.config.note || ((desktopPanel.config.scales || []).length === 1
+                                            ? "Windows 在此分辨率只提供一个缩放比例。"
+                                            : "更改分辨率后优先使用最大缩放，调整结果自动保存。")
+                                    }
+                                }
+                                GroupCard {
+                                    visible: screenPage.section === 0
+                                    title: "画面来源"
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        FieldName { text: "镜像显示器" }
                                         HostCombo {
+                                            objectName: "monitorBox"
+                                            Layout.minimumWidth: 0
                                             hostModel: host.monitorModel
                                             hostIndex: host.monitorIndex
+                                            emptyText: "未找到显示器"
                                             onActivated: (i) => host.setMonitorIndex(i)
                                         }
+                                        Button {
+                                            objectName: "refreshMonitors"
+                                            text: "刷新"
+                                            onClicked: host.refreshScreenSources()
+                                        }
                                     }
-                                    Label { text: "画质"; color: win.ink }
+                                    ScreenNote {
+                                        text: host.extendedDesktop ? "此选择仅用于屏幕镜像，扩展桌面使用独立显示器。"
+                                            : "开启「扩展桌面」后，可在这里调整分辨率和缩放。"
+                                    }
+                                }
+                                GroupCard {
+                                    title: "串流画质"
+                                    visible: screenPage.section === 0
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        FieldName { text: "编码偏好" }
+                                        ComboBox {
+                                            objectName: "videoModeBox"
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            model: ["自动（硬件优先）", "优先 H.265 · 硬件", "优先 VP8 · CPU", "优先 H.264 · 硬件", "JPEG · 兼容"]
+                                            currentIndex: host.videoMode
+                                            onActivated: (i) => host.setVideoMode(i)
+                                        }
+                                    }
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Repeater {
                                             model: host.qualityModel
-                                            RadioButton {
+                                            ScreenButton {
+                                                objectName: "quality" + index
                                                 text: model.display
-                                                checked: host.qualityIndex === index
+                                                selected: host.qualityIndex === index
                                                 onClicked: host.setQualityIndex(index)
                                             }
                                         }
                                     }
+                                    ScreenNote { objectName: "videoDelivery"; text: host.videoFormat }
                                 }
 
                                 GroupCard {
-                                    title: "外观"
-                                    RowLayout {
+                                    title: "监视卡片"
+                                    visible: screenPage.section === 1
+                                    status: screenPage.monitoring ? "音箱显示中" : "布局预览"
+                                    statusColor: screenPage.monitoring ? (win.dark ? "#63DFA4" : win.ok) : win.muted
+                                    GridLayout {
                                         Layout.fillWidth: true
-                                        Switch {
-                                            text: "浅色"
-                                            checked: host.lightTheme
-                                            onClicked: host.setLightTheme(checked)
+                                        columns: screenPage.availableWidth >= 480 ? 2 : 1
+                                        columnSpacing: 16
+                                        rowSpacing: 9
+                                        HudView {
+                                            id: previewBox
+                                            objectName: "previewBox"
+                                            Layout.fillWidth: true
+                                            Layout.maximumWidth: 470
+                                            Layout.preferredWidth: 300
+                                            Layout.minimumWidth: 0
+                                            Layout.preferredHeight: width * 0.6
+                                            Layout.alignment: Qt.AlignHCenter
+                                            samples: host.hudSamples
+                                            light: host.lightTheme
                                         }
-                                        Switch {
-                                            text: "吊装"
-                                            checked: host.upsideDown
-                                            onClicked: host.setUpsideDown(checked)
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 165
+                                            Layout.preferredWidth: 182
+                                            spacing: 8
+                                            Button {
+                                                objectName: "editHudButton"
+                                                Layout.fillWidth: true
+                                                text: "编辑卡片"
+                                                highlighted: true
+                                                onClicked: host.openHudPreview()
+                                            }
+                                            Button {
+                                                objectName: "syncHudButton"
+                                                Layout.fillWidth: true
+                                                text: "应用到音箱"
+                                                enabled: host.connected
+                                                onClicked: host.applyHud()
+                                            }
+                                            ScreenNote { text: host.hudSyncNote }
                                         }
                                     }
-                                    Label { text: "系统旋转"; color: win.ink }
+                                }
+                                GroupCard {
+                                    id: backPanel
+                                    title: "监视页背景"
+                                    visible: screenPage.section === 1
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        ScreenButton {
+                                            objectName: "hudBgDefault"
+                                            text: "默认"
+                                            enabled: screenPage.canSetBg
+                                            selected: screenPage.bg.ready && screenPage.bg.sel === -1
+                                            onClicked: host.selectHudBackground(-1)
+                                        }
+                                        Repeater {
+                                            model: 3
+                                            ScreenButton {
+                                                objectName: "hudBg" + index
+                                                enabled: screenPage.canSetBg && !!screenPage.bg.used[index]
+                                                selected: screenPage.bg.sel === index
+                                                text: screenPage.bg.used[index] ? "背景 " + (index+1) : "空位 " + (index+1)
+                                                onClicked: host.selectHudBackground(index)
+                                            }
+                                        }
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Button {
+                                            objectName: "uploadHudButton"
+                                            text: "上传背景"
+                                            enabled: screenPage.canSetBg
+                                            onClicked: host.uploadHudBg()
+                                        }
+                                        ScreenNote {
+                                            text: screenPage.bg.note || "仅改变音箱监视页，时钟壁纸保持不变。"
+                                        }
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label { text: "信息层不透明度"; color: win.ink }
+                                        Slider {
+                                            id: hudOpacity
+                                            objectName: "hudOpacity"
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 80
+                                            enabled: screenPage.canSetBg
+                                            from: 20; to: 100; stepSize: 1
+                                            snapMode: Slider.SnapAlways
+                                            value: screenPage.bg.alpha
+                                            onPressedChanged: if (!pressed && enabled) host.setHudOpacity(Math.round(value))
+                                            onMoved: if (!pressed && enabled) host.setHudOpacity(Math.round(value))
+                                        }
+                                        Label { text: Math.round(hudOpacity.value) + "%"; color: win.ink; Layout.preferredWidth: 40 }
+                                    }
+                                }
+                                GroupCard {
+                                    title: "硬盘监测"
+                                    visible: screenPage.section === 1
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        FieldName { text: "主监测盘" }
+                                        HostCombo {
+                                            objectName: "diskBox"
+                                            Layout.minimumWidth: 0
+                                            hostModel: host.diskModel
+                                            hostIndex: host.diskIndex
+                                            emptyText: "未发现硬盘"
+                                            onActivated: (i) => host.setDiskIndex(i)
+                                        }
+                                        Button { text: "刷新"; onClicked: host.refreshScreenSources() }
+                                    }
+                                    ScreenNote { text: "容量、活动率和底部读写速度跟随主监测盘。" }
+                                    Switch {
+                                        objectName: "diskMultiSwitch"
+                                        text: "多盘显示"
+                                        visible: host.diskCardAvailable
+                                        checked: host.diskMulti
+                                        onClicked: host.setDiskMulti(checked)
+                                    }
+                                    ScreenNote {
+                                        visible: !host.diskCardAvailable
+                                        text: "将任一卡片的主指标改为磁盘类指标，即可启用多盘。"
+                                    }
+                                    GridLayout {
+                                        Layout.fillWidth: true
+                                        visible: host.diskMulti
+                                        columns: 3
+                                        columnSpacing: 8
+                                        Repeater {
+                                            model: 3
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                Layout.preferredWidth: 1
+                                                Layout.minimumWidth: 0
+                                                Label { text: "位置 " + (index + 2); color: win.muted; font.pixelSize: 12 }
+                                                HostCombo {
+                                                    objectName: "diskSlot" + index
+                                                    Layout.minimumWidth: 0
+                                                    hostModel: host.diskSlotModel
+                                                    hostIndex: host.diskSlotIndexes[index]
+                                                    onActivated: (i) => host.setDiskSlotIndex(index, i)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                GroupCard {
+                                    title: "方向与外观"
+                                    visible: screenPage.section === 2
+                                    Switch {
+                                        objectName: "lightThemeSwitch"
+                                        text: "浅色模式"
+                                        checked: host.lightTheme
+                                        onClicked: host.setLightTheme(checked)
+                                    }
                                     RowLayout {
                                         objectName: "sysRotationRow"
                                         Layout.fillWidth: true
+                                        FieldName { text: "屏幕方向" }
                                         Repeater {
                                             model: host.rotationModel
-                                            RadioButton {
+                                            ScreenButton {
+                                                objectName: "rotation" + index
                                                 text: model.display
-                                                checked: host.rotationIndex === index
+                                                selected: host.rotationIndex === index
                                                 onClicked: host.setRotationIndex(index)
                                             }
                                         }
                                     }
-                                    Label {
-                                        text: "锁定整机正向或倒转。音箱没有陀螺仪，不会自动转。"
-                                        color: win.muted
-                                        wrapMode: Text.Wrap
-                                        Layout.fillWidth: true
+                                    ScreenNote {
+                                        text: host.transportIndex === 2 ? "WiFi 直连下可旋转 LX04 界面。整机旋转需系统权限或 ADB。"
+                                              : "屏幕方向会同步到音箱系统。"
                                     }
                                     Switch {
+                                        objectName: "upsideDownSwitch"
+                                        text: "单独翻转 LX04 画面"
+                                        checked: host.upsideDown
+                                        onClicked: host.setUpsideDown(checked)
+                                    }
+                                    ScreenNote {
+                                        text: host.upsideDown && host.rotationIndex === 1 ? "两项都已倒转，画面会恢复正向。"
+                                               : "吊装时可用，额外旋转 180°，不影响其他应用。"
+                                    }
+                                }
+                                GroupCard {
+                                    title: "后台与通知"
+                                    visible: screenPage.section === 2
+                                    Switch {
                                         objectName: "uiHiddenSwitch"
-                                        text: "后台运行"
+                                        text: "音箱端后台运行"
                                         checked: host.uiHidden
                                         onClicked: host.setUiHidden(checked)
                                     }
-                                    Label {
-                                        text: "隐藏桥接画面，屏幕还给小爱。麦克风和喇叭仍在后台。"
-                                        color: win.muted
-                                        wrapMode: Text.Wrap
-                                        Layout.fillWidth: true
-                                    }
-                                    Label {
-                                        text: host.pcLine
-                                        color: win.muted
-                                        wrapMode: Text.Wrap
-                                        Layout.fillWidth: true
-                                        visible: host.pcLine.length > 0
+                                    ScreenNote { text: "将屏幕交还给小爱，音频连接保留。选择上方任一画面可再次打开 LX04。" }
+                                    Switch {
+                                        objectName: "toastMirrorSwitch"
+                                        text: "同步系统弹窗（实验性）"
+                                        checked: host.toastMirror
+                                        onClicked: host.setToastMirror(checked)
                                     }
                                 }
                             }
@@ -1031,12 +1345,144 @@ ApplicationWindow {
                                 spacing: 12
 
                                 GroupCard {
-                                    title: "系统"
-                                    Switch {
-                                        text: "开机自启动"
-                                        checked: host.autostart
-                                        onClicked: host.setAutostart(checked)
+                                    id: loginPanel
+                                    objectName: "loginPanel"
+                                    title: "登录时启动"
+                                    property var saved: host.loginState
+                                    property string choice: "off"
+                                    readonly property bool busy: !!saved.busy
+                                    readonly property bool ready: saved.mode !== "unknown"
+                                    readonly property bool dirty: choice !== saved.mode || !!saved.repair
+                                        || (choice === "task" && secondsBox.value !== saved.delay)
+                                    status: busy ? "正在处理…" : saved.error ? "设置失败"
+                                        : saved.repair ? "需要修复" : dirty && ready ? "尚未应用"
+                                        : saved.mode === "task" ? "计划启动已启用"
+                                        : saved.mode === "regular" ? "常规启动已启用" : ""
+                                    statusColor: saved.error ? (win.dark ? "#FF9FA8" : win.err)
+                                        : saved.repair || dirty ? (win.dark ? "#FFCC73" : win.warn)
+                                        : (win.dark ? "#69D6A0" : win.ok)
+                                    onVisibleChanged: if (visible) host.refreshLogin()
+                                    onSavedChanged: {
+                                        if (!saved.busy && saved.mode !== "unknown") {
+                                            choice = saved.mode
+                                            secondsBox.value = saved.delay
+                                        }
                                     }
+                                    Flow {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+                                        enabled: loginPanel.ready && !loginPanel.busy
+                                        Repeater {
+                                            model: [{key: "off", label: "关闭"},
+                                                    {key: "regular", label: "常规启动"},
+                                                    {key: "task", label: "计划启动"}]
+                                            RadioButton {
+                                                objectName: "login_" + modelData.key
+                                                text: modelData.label
+                                                checked: loginPanel.choice === modelData.key
+                                                onClicked: loginPanel.choice = modelData.key
+                                            }
+                                        }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        color: win.muted
+                                        wrapMode: Text.Wrap
+                                        text: loginPanel.choice === "task"
+                                            ? "由 Windows 任务计划程序在当前用户登录后启动，自动连接音箱并驻留托盘。"
+                                            : loginPanel.choice === "regular" ? "使用 Windows 常规启动项，登录后自动运行。"
+                                            : "登录后不自动运行，可手动打开软件。"
+                                    }
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        visible: loginPanel.choice === "task"
+                                        enabled: !loginPanel.busy
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Label { text: "延迟启动"; color: win.ink }
+                                            SpinBox {
+                                                id: secondsBox
+                                                objectName: "loginSeconds"
+                                                editable: true
+                                                from: 0
+                                                to: 3600
+                                                Layout.preferredWidth: 150
+                                                textFromValue: (value, locale) => String(value)
+                                                valueFromText: (text, locale) => Number(text)
+                                            }
+                                            Label { text: "秒"; color: win.ink }
+                                        }
+                                        Flow {
+                                            Layout.fillWidth: true
+                                            spacing: 6
+                                            Repeater {
+                                                model: [0, 15, 30, 60]
+                                                Button {
+                                                    objectName: "delay_" + modelData
+                                                    implicitWidth: Math.max(64, contentItem.implicitWidth + 22)
+                                                    text: modelData === 0 ? "立即" : modelData + " 秒"
+                                                    highlighted: secondsBox.value === modelData
+                                                    onClicked: secondsBox.value = modelData
+                                                }
+                                            }
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.Wrap
+                                            color: win.muted
+                                            text: "可设 0 到 3600 秒。设为 0 时登录后立即启动。"
+                                        }
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Button {
+                                            objectName: "applyLogin"
+                                            text: "应用设置"
+                                            highlighted: true
+                                            enabled: loginPanel.ready && !loginPanel.busy
+                                            onClicked: {
+                                                forceActiveFocus()
+                                                host.applyLogin(loginPanel.choice, secondsBox.value)
+                                            }
+                                        }
+                                        Button {
+                                            objectName: "refreshLogin"
+                                            text: "刷新"
+                                            enabled: !loginPanel.busy
+                                            onClicked: host.refreshLogin()
+                                        }
+                                    }
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: text.length > 0
+                                        wrapMode: Text.Wrap
+                                        color: loginPanel.saved.error ? (win.dark ? "#FF9FA8" : win.err) : win.muted
+                                        text: loginPanel.saved.error || (loginPanel.dirty && loginPanel.ready && !loginPanel.saved.repair
+                                            ? "点击「应用设置」保存更改。" : loginPanel.saved.message || "")
+                                    }
+                                }
+                                GroupCard {
+                                    title: "米家插座"
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        Label {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            text: host.plugState.detail
+                                            textFormat: Text.PlainText
+                                            color: host.plugState.enabled ? win.ink : win.muted
+                                            wrapMode: Text.Wrap
+                                        }
+                                        Button {
+                                            objectName: "setupPlug"
+                                            text: host.plugState.enabled ? "管理插座" : "连接插座"
+                                            onClicked: host.setupPlug()
+                                        }
+                                    }
+                                }
+                                GroupCard {
+                                    title: "系统"
                                     Switch {
                                         text: "关闭后最小化到托盘"
                                         checked: host.minimizeToTray
@@ -1186,6 +1632,5 @@ ApplicationWindow {
             win.logLines = win.logLines.concat([line])
             win.applyLog()
         }
-        function onConnectedChanged() { win.uptimeSec = 0 }
     }
 }

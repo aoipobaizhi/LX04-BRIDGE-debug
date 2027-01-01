@@ -201,7 +201,7 @@ def main() -> int:
     latest = DIST / name
     old_onefile = DIST / f"{name}.exe"
 
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyinstaller", "sounddevice", "pycaw", "comtypes", "psutil", "PySide6"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pyinstaller", "sounddevice", "pycaw", "comtypes", "psutil", "PySide6", "av==19.1.0"])
     subprocess.check_call(
         [sys.executable, "-c", "import comtypes.client; comtypes.client.GetModule('UIAutomationCore.dll')"]
     )
@@ -303,6 +303,10 @@ def main() -> int:
         "cffi",
         "--collect-all",
         "pycaw",
+        "--collect-all",
+        "av",
+        "--copy-metadata",
+        "av",
         "--add-data",
         f"{HOST / 'qml'};qml",
         "--add-data",

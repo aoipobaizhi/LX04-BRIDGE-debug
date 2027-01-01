@@ -73,6 +73,22 @@ final class DisplayPrefs {
         prefs(context).edit().putBoolean(KEY_SCREEN_MIRROR, on).apply();
     }
 
+    static boolean isDesktopTouchEnabled(Context context) {
+        return prefs(context).getBoolean("desktop_touch_enabled", true);
+    }
+
+    static void setDesktopTouchEnabled(Context context, boolean on) {
+        prefs(context).edit().putBoolean("desktop_touch_enabled", on).apply();
+    }
+
+    static boolean playMeter(Context context) {
+        return prefs(context).getBoolean("play_meter", false);
+    }
+
+    static void setPlayMeter(Context context, boolean on) {
+        prefs(context).edit().putBoolean("play_meter", on).apply();
+    }
+
     static boolean isAutoHideMute(Context context) {
         return prefs(context).getBoolean(KEY_AUTO_HIDE_MUTE, false);
     }

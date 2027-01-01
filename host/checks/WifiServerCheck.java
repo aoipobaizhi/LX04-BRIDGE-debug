@@ -172,6 +172,12 @@ class DisplayPrefs {
 }
 class BridgeState {
     volatile boolean clientConnected, clientIsLan, flushStatus;
+    volatile boolean virtualDesktop, desktopActive, desktopTouchEnabled;
+    volatile long desktopTouchView, desktopClose, desktopRetry;
+    volatile boolean avcReady, avcPlaying;
+    volatile int videoReady, videoCodec, videoWaitMs = -1;
+    volatile long lastCursorUdp;
+    volatile JSONObject desktopRequest;
     boolean usbConnected, usbAdb, recording, micMuted, spkMuted, lightTheme;
     boolean uiHidden, screenMirror, toastOverlay, wifiOn, wifiPairing, wifiPaired;
     String wifiIp = "", wifiPairCode = "", audioSource = "", apkVersion = "";
@@ -186,6 +192,7 @@ class HudBackground {
     static final HudBackground INSTANCE = new HudBackground();
     static final int SLOTS = 3;
     int selected() { return -1; }
+    int version() { return 0; }
     int alpha() { return 100; }
     boolean used(int slot) { return false; }
 }

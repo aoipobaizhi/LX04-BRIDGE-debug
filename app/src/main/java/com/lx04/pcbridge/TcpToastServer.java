@@ -21,11 +21,19 @@ final class TcpToastServer {
     private final AtomicInteger seq = new AtomicInteger();
     private final Object outLock = new Object();
     private volatile boolean running;
-    private ServerSocket server;
-    private Thread acceptThread;
+    private volatile ServerSocket server;
+    private volatile Thread acceptThread;
     private volatile Socket client;
     private volatile OutputStream out;
-    private final java.util.concurrent.ArrayBlockingQueue<byte[]> outbound =
+    private static final class Event {
+        final OutputStream target;
+        final byte[] data;
+        Event(OutputStream target, byte[] data) {
+            this.target = target;
+            this.data = data;
+        }
+    }
+    private final java.util.concurrent.ArrayBlockingQueue<Event> outbound =
             new java.util.concurrent.ArrayBlockingQueue<>(8);
     private Thread writerThread;
 
@@ -80,22 +88,24 @@ final class TcpToastServer {
         byte[] payload = json.toString().getBytes(StandardCharsets.UTF_8);
         byte[] frame = Protocol.encode(Protocol.EVENT, (byte) 0, seq.incrementAndGet(),
                 SystemClock.elapsedRealtime(), payload);
-        if (out == null) {
+        OutputStream target = out;
+        if (target == null) {
             return false;
         }
         // 只入队，交给专用写线程发送。
         // 以前是在调用线程里直接 write+flush：音箱上点弹窗按钮走的是 UI 线程，
         // PC 侧一旦不读 17892，写阻塞就会变成 ANR。
-        if (!outbound.offer(frame)) {
+        Event event = new Event(target, frame);
+        if (!outbound.offer(event)) {
             outbound.poll();
-            outbound.offer(frame);
+            return outbound.offer(event);
         }
         return true;
     }
 
     private void writeLoop() {
         while (running) {
-            byte[] frame;
+            Event frame;
             try {
                 frame = outbound.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (InterruptedException exc) {
@@ -107,10 +117,10 @@ final class TcpToastServer {
             try {
                 synchronized (outLock) {
                     OutputStream stream = out;
-                    if (stream == null) {
+                    if (stream == null || stream != frame.target) {
                         continue;
                     }
-                    stream.write(frame);
+                    stream.write(frame.data);
                     stream.flush();
                 }
             } catch (Exception ignored) {
@@ -125,12 +135,14 @@ final class TcpToastServer {
             ServerSocket bound = new ServerSocket();
             bound.setReuseAddress(true);
             bound.bind(new java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), Protocol.TOAST_PORT), 1);
-            server = bound;
-            if (!running) {
-                closeQuietly(bound);
-                return;
+            synchronized (this) {
+                if (!running || acceptThread != Thread.currentThread()) {
+                    closeQuietly(bound);
+                    return;
+                }
+                server = bound;
             }
-            while (running) {
+            while (running && acceptThread == Thread.currentThread()) {
                 Socket socket;
                 try {
                     socket = bound.accept();
@@ -144,20 +156,28 @@ final class TcpToastServer {
                     closeQuietly(socket);
                     continue;
                 }
-                closeQuietly(client);
-                client = socket;
-                handleClient(socket);
-                if (client == socket) {
-                    client = null;
+                // Accept a replacement even while a stale peer is idle or mid-frame.
+                synchronized (this) {
+                    if (!running || acceptThread != Thread.currentThread()) {
+                        closeQuietly(socket);
+                        break;
+                    }
+                    closeQuietly(client);
+                    synchronized (outLock) {
+                        out = null;
+                        client = socket;
+                        outbound.clear();
+                    }
                 }
-                synchronized (outLock) {
-                    out = null;
-                }
+                Thread reader = new Thread(() -> handleClient(socket), "lx04-toast-in");
+                reader.setDaemon(true);
+                reader.start();
             }
         } catch (Exception ignored) {
         } finally {
-            // 绑定失败时复位，否则 running 永远为 true，start() 再也不重试。
-            running = false;
+            synchronized (this) {
+                if (acceptThread == Thread.currentThread()) stop();
+            }
         }
     }
 
@@ -173,6 +193,7 @@ final class TcpToastServer {
             InputStream in = socket.getInputStream();
             OutputStream stream = socket.getOutputStream();
             synchronized (outLock) {
+                if (!running || client != socket) return;
                 out = stream;
             }
             byte[] header = new byte[Protocol.HEADER_SIZE];
@@ -192,7 +213,7 @@ final class TcpToastServer {
                     byte[] pong = Protocol.encode(Protocol.PONG, (byte) 0, frame.seq,
                             SystemClock.elapsedRealtime(), new byte[0]);
                     synchronized (outLock) {
-                        if (out != null) {
+                        if (out == stream && client == socket) {
                             out.write(pong);
                             out.flush();
                         }
@@ -203,7 +224,8 @@ final class TcpToastServer {
                     continue;
                 }
                 try {
-                    callback.onControl(new JSONObject(new String(payload, StandardCharsets.UTF_8)));
+                    JSONObject json = new JSONObject(new String(payload, StandardCharsets.UTF_8));
+                    if (client == socket && running) callback.onControl(json);
                 } catch (Exception ignored) {
                 }
             }
@@ -211,6 +233,7 @@ final class TcpToastServer {
         } finally {
             synchronized (outLock) {
                 if (client == socket) {
+                    client = null;
                     out = null;
                 }
             }

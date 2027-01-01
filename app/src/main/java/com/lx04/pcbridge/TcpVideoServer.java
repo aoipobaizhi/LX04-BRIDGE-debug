@@ -9,8 +9,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 
 final class TcpVideoServer {
+    private static final int VIDEO_SOURCE = 0x40;
+    private static final int VIDEO_EXTENDED = 0x20;
+
     interface Callback {
-        void onVideo(byte[] jpeg);
+        void onVideo(byte[] payload, int format);
     }
 
     private final Callback callback;
@@ -18,7 +21,6 @@ final class TcpVideoServer {
     private ServerSocket server;
     private Thread acceptThread;
     private volatile Socket client;
-    private final Object outLock = new Object();
 
     TcpVideoServer(Callback callback) {
         this.callback = callback;
@@ -37,54 +39,47 @@ final class TcpVideoServer {
         running = false;
         closeQuietly(client);
         client = null;
-        if (server != null) {
-            try {
-                server.close();
-            } catch (Exception ignored) {
-            }
-            server = null;
-        }
+        closeQuietly(server);
+        server = null;
         if (acceptThread != null) {
             acceptThread.interrupt();
+            acceptThread = null;
         }
     }
 
     private void acceptLoop() {
-        try {
-            // SO_REUSEADDR 必须在 bind 之前设置，构造带端口的 ServerSocket 已经绑过了。
-            ServerSocket bound = new ServerSocket();
-            bound.setReuseAddress(true);
-            bound.bind(new java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), Protocol.VIDEO_PORT), 1);
-            server = bound;
-            if (!running) {
-                closeQuietly(bound);
-                return;
+        try (ServerSocket bound = new ServerSocket()) {
+            synchronized (this) {
+                if (acceptThread != Thread.currentThread()) return;
+                bound.setReuseAddress(true);
+                bound.bind(new java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), Protocol.VIDEO_PORT), 1);
+                server = bound;
             }
-            while (running) {
-                Socket socket;
-                try {
-                    socket = bound.accept();
-                } catch (Exception e) {
-                    if (!running) {
-                        break;
-                    }
-                    continue;
-                }
+            while (!bound.isClosed()) {
+                Socket socket = bound.accept();
                 if (!WifiPairServer.INSTANCE.acceptPeer(socket)) {
                     closeQuietly(socket);
                     continue;
                 }
-                closeQuietly(client);
-                client = socket;
-                handleClient(socket);
-                if (client == socket) {
-                    client = null;
+                synchronized (this) {
+                    if (server != bound) {
+                        closeQuietly(socket);
+                        return;
+                    }
+                    // An idle video socket can outlive a PC reboot. Keep accepting
+                    // while a reader is blocked, then retire it on a paired reconnect.
+                    closeQuietly(client);
+                    client = socket;
+                    Thread reader = new Thread(() -> handleClient(socket), "lx04-video-in");
+                    reader.setDaemon(true);
+                    reader.start();
                 }
             }
         } catch (Exception ignored) {
         } finally {
-            // 绑定失败时复位，否则 running 永远为 true，start() 再也不重试。
-            running = false;
+            synchronized (this) {
+                if (acceptThread == Thread.currentThread()) stop();
+            }
         }
     }
 
@@ -112,19 +107,31 @@ final class TcpVideoServer {
                 if (frame.payloadLength > 0 && !readFully(in, payload)) {
                     break;
                 }
-                if (frame.type != Protocol.VIDEO || payload.length < 24) {
+                int flags = frame.flags & 255;
+                boolean tagged = (flags & VIDEO_SOURCE) != 0;
+                boolean extended = (flags & VIDEO_EXTENDED) != 0;
+                int format = tagged ? flags & ~(VIDEO_SOURCE | VIDEO_EXTENDED) : flags;
+                if (frame.type != Protocol.VIDEO || format > 3 || payload.length < (format == 0 ? 24 : 5)) {
                     continue;
                 }
                 byte[] ack = Protocol.encode(Protocol.VIDEO_ACK, (byte) 0, frame.seq,
                         SystemClock.elapsedRealtime(), new byte[0]);
-                synchronized (outLock) {
-                    out.write(ack);
-                    out.flush();
+                out.write(ack);
+                out.flush();
+                // ACK even stale frames. Serialize tagged delivery with setDisplayMode's
+                // decoder reset, without holding a server lock during the mode check.
+                synchronized (tagged ? BridgeService.STATE : this) {
+                    if (client != socket) break;
+                    if (tagged && (!BridgeService.STATE.clientConnected || !BridgeService.STATE.screenMirror
+                            || BridgeService.STATE.virtualDesktop != extended)) continue;
+                    callback.onVideo(payload, format);
                 }
-                callback.onVideo(payload);
             }
         } catch (Exception ignored) {
         } finally {
+            synchronized (this) {
+                if (client == socket) client = null;
+            }
             closeQuietly(socket);
         }
     }

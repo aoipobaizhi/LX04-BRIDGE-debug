@@ -1,4 +1,4 @@
-"""Host-side 800x480 mock of the LX04 HUD. Style only; no live PC stats."""
+"""Host-side 800x480 LX04 HUD preview with optional live PC samples."""
 from __future__ import annotations
 
 import json
@@ -43,6 +43,16 @@ METRICS = (
     ("netU", "上传速度", "—"),
     ("cores", "CPU 核数", "24 核"),
     ("gpuN", "显卡型号", "RTX 4070 SUPER"),
+    ("cpuN", "CPU 型号", "Core i7"),
+    ("vramGB", "显存容量", "4.32 / 12.00 GB"),
+    ("diskRead", "磁盘读取", "8.50 MB/s"),
+    ("diskWrite", "磁盘写入", "1.20 MB/s"),
+    ("plugW", "插座功率", "110 W"),
+    ("plugToday", "今日用电", "0.60 kWh"),
+    ("up", "运行时长", "2小时15分"),
+    ("diskN", "磁盘盘符", "C:"),
+    ("name", "电脑名称", "电脑"),
+    ("source", "监测来源", "Windows"),
 )
 METRIC_LABEL = {key: label for key, label, _sample in METRICS}
 METRIC_SAMPLE = {key: sample for key, _label, sample in METRICS}
@@ -51,28 +61,60 @@ NONE_METRIC = "none"
 NONE_LABEL = "不显示"
 CHART_FOLLOW = "main"
 CHART_FOLLOW_LABEL = "跟随大字"
-CHART_METRICS = tuple(key for key, _label, _sample in METRICS if key not in {"cores", "gpuN", "disks"})
+CHART_METRICS = tuple(key for key, _label, _sample in METRICS
+                      if key not in {"cores", "gpuN", "disks", "cpuN", "up", "diskN", "name", "source"})
 VALUE_SIZE_DEFAULT = 28
 SUB_SIZE_DEFAULT = 11
 VALUE_SIZE_MIN, VALUE_SIZE_MAX = 12, 56
 SUB_SIZE_MIN, SUB_SIZE_MAX = 8, 28
 MAX_SUBS = 4
+SINGLE_DISK_METRICS = ("disk", "diskIo", "diskGB", "diskRead", "diskWrite", "diskN")
+
+
+def disk_card_flags(state: dict) -> tuple[bool, bool]:
+    """The speaker selects its renderer by main metric, regardless of slot."""
+    metrics = {card.get("metric") for card in state["cards"]}
+    multi = "disks" in metrics
+    return multi or bool(metrics.intersection(SINGLE_DISK_METRICS)), multi
+
+
+def toggle_disk_card(state: dict, multi: bool) -> bool:
+    available, active = disk_card_flags(state)
+    if not available or multi == active:
+        return False
+    if multi:
+        # Prefer the original disk slot. Leave all other custom cards alone.
+        candidates = [card for card in state["cards"] if card["metric"] in SINGLE_DISK_METRICS]
+        card = next((c for c in candidates if c.get("key") == "disk"), candidates[0])
+        card["single_disk_metric"] = card["metric"]
+        card["metric"] = "disks"
+    else:
+        for card in state["cards"]:
+            if card["metric"] == "disks":
+                old = card.pop("single_disk_metric", "disk")
+                card["metric"] = old if old in SINGLE_DISK_METRICS else "disk"
+    bump_rev(state)
+    return True
 
 
 def metric_label(key: str) -> str:
     return METRIC_LABEL.get(key) or METRIC_LABEL["cpu"]
 
 
-_LIVE: dict[str, str] = {}
+_LIVE: dict = {}
 
 
 def set_live_samples(samples: dict | None) -> None:
     global _LIVE
-    _LIVE = {str(k): str(v) for k, v in (samples or {}).items()}
+    _LIVE = dict(samples or {})
 
 
 def metric_sample(key: str) -> str:
     if _LIVE:
+        if key == "disks":
+            return "  ".join(str(r[0]) + (f"{int(r[2]+.5)}%" if 0 <= r[2] <= 100 else "—")
+                            for r in (_LIVE.get("disks") or [])[:4]
+                            if isinstance(r, (list, tuple)) and len(r) > 2 and type(r[2]) in (float, int)) or "—"
         return str(_LIVE.get(key) or "—")
     return METRIC_SAMPLE.get(key) or "—"
 
@@ -199,7 +241,7 @@ def default_title_for(metric: str, slot_title: str) -> str:
         return "显存"
     if metric == "ram" or metric == "ramGB":
         return "内存"
-    if metric == "disk" or metric == "diskGB":
+    if metric in ("disk", "diskGB", "disks"):
         return "磁盘"
     if metric == "diskIo":
         return "IO"
@@ -211,7 +253,7 @@ def default_title_for(metric: str, slot_title: str) -> str:
         return "核数"
     if metric == "gpuN":
         return "显卡"
-    return slot_title
+    return METRIC_LABEL.get(metric, slot_title)
 
 
 def _host_dir() -> Path:
@@ -337,7 +379,9 @@ def palette(light: bool) -> dict[str, str]:
     return {
         "bg": "#0B1220",
         "panel": "#141C2E",
-        "card": "#1A2438",
+        "card": "#2D3D56",
+        "card_title": "#ECF3FF",
+        "card_dim": "#BACCE5",
         "meter_bg": "#1E2A44",
         "button": "#223154",
         "text": "#E8EEF8",
@@ -383,9 +427,9 @@ def load_state(light: bool = False) -> dict:
         data = json.loads(PREVIEW_FILE.read_text(encoding="utf-8"))
     except Exception:
         return base
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not isinstance(data.get("cards", []), list):
         return base
-    saved = {item.get("key"): item for item in data.get("cards") or [] if isinstance(item, dict)}
+    saved = {str(item.get("key")): item for item in data.get("cards") or [] if isinstance(item, dict)}
     for card in base["cards"]:
         extra = saved.get(card["key"]) or {}
         if extra.get("title"):
@@ -393,6 +437,8 @@ def load_state(light: bool = False) -> dict:
         metric = str(extra.get("metric") or "")
         if metric in METRIC_LABEL:
             card["metric"] = metric
+        if metric == "disks" and extra.get("single_disk_metric") in SINGLE_DISK_METRICS:
+            card["single_disk_metric"] = extra["single_disk_metric"]
         subs = card_sub_metrics(extra)
         if subs:
             store_sub_metrics(card, subs)
@@ -425,7 +471,10 @@ def load_state(light: bool = False) -> dict:
         )
         if extra.get("value_shift") or extra.get("valueShift"):
             card["value_shift"] = True
-    base["rev"] = int(data.get("rev") or 0)
+    try:
+        base["rev"] = int(data.get("rev") or 0)
+    except (ValueError, TypeError, OverflowError):
+        base["rev"] = 0
     if base["rev"] <= 0 and not style_is_default(base):
         base["rev"] = 1
     return base
@@ -683,26 +732,34 @@ def _draw_hud_body(canvas, colors: dict[str, str], cards: list, w: float, h: flo
     _round_rect(canvas, dp(12), dp(12), w - dp(12), h - dp(12), dp(18), colors["panel"])
 
     canvas.create_oval(dp(15), dp(15), dp(29), dp(29), fill=OK, outline="")
-    top_font = _font(12)
-    canvas.create_text(dp(36), dp(27), text="USB ADB", fill=colors["dim"], font=top_font, anchor="sw")
     now = datetime.now()
     clock = f"{now.month}月{now.day}日  {now.strftime('%H:%M:%S')}"
     clock_font = _font(13, medium=True)
     clock_w = _measure(clock_font, clock)
-    clock_x = w - dp(40) - clock_w
+    clock_x = w - dp(20) - clock_w
     canvas.create_text(clock_x, dp(27), text=clock, fill=colors["text"], font=clock_font, anchor="sw")
     mid_font = _font(11)
-    mid = _fit(mid_font, "电脑  ·  预览", max(0, clock_x - dp(12) - dp(110)))
-    canvas.create_text(dp(110), dp(27), text=mid, fill=colors["dim"], font=mid_font, anchor="sw")
+    right_edge = clock_x - dp(12)
+    if _LIVE.get("plugEnabled"):
+        for label, font, ink in (("插座 " + (_LIVE.get("plugW") or "— W"), clock_font,
+                                  "#6AE5BD" if "card_dim" in colors else "#006D55"),
+                                 ("今日 " + (_LIVE.get("plugToday") or "— kWh"), mid_font, colors["dim"])):
+            left = right_edge - _measure(font, label)
+            if left < dp(96):
+                break
+            canvas.create_text(left, dp(27), text=label, fill=ink, font=font, anchor="sw")
+            right_edge = left - dp(12)
+    info = "  ·  ".join(_LIVE.get(k) for k in ("name", "source", "up") if _LIVE.get(k))
+    mid = _fit(mid_font, info or "布局预览", max(0, right_edge - dp(36)))
+    canvas.create_text(dp(36), dp(27), text=mid, fill=colors["dim"], font=mid_font, anchor="sw")
 
-    mute_top = h - dp(64)
-    mute_gap = dp(10)
     meter_h = dp(18)
+    meter_top = h - dp(12) - meter_h
     top = dp(44)
     left = dp(16)
     right = w - dp(16)
     gap = dp(8)
-    bottom = mute_top - dp(8) - meter_h
+    bottom = meter_top - dp(8)
     card_h = bottom - top
     card_w = (right - left - gap * 3) / 4.0
 
@@ -710,27 +767,16 @@ def _draw_hud_body(canvas, colors: dict[str, str], cards: list, w: float, h: flo
         x = left + (card_w + gap) * index
         _draw_card(canvas, x, top, card_w, card_h, card, colors)
 
-    net_font = _font(12)
-    meter_top = mute_top - meter_h
-    down = metric_sample("netD")
-    up = metric_sample("netU")
-    canvas.create_text(
-        dp(18),
-        meter_top + dp(14),
-        text=f"↓ {down}    ↑ {up}",
-        fill=colors["dim"],
-        font=net_font,
-        anchor="sw",
-    )
-    play_l, play_t, play_r, play_b = dp(210), meter_top, w - dp(18), mute_top - dp(4)
-    _round_rect(canvas, play_l, play_t, play_r, play_b, dp(10), colors["meter_bg"])
-    fill = max(dp(8), (play_r - play_l - 8) * 0.35)
-    _round_rect(canvas, play_l + 4, play_t + 4, play_l + 4 + fill, play_b - 4, dp(8), PLAY)
-
-    mic = (dp(18), mute_top, w / 2.0 - mute_gap / 2.0, h - dp(12))
-    spk = (w / 2.0 + mute_gap / 2.0, mute_top, w - dp(18), h - dp(12))
-    _draw_mute(canvas, mic, "麦克风", colors)
-    _draw_mute(canvas, spk, "扬声器", colors)
+    down, up = metric_sample("netD"), metric_sample("netU")
+    for x, width, label in (
+        (0.034, 0.23, "↓ " + down),
+        (0.273, 0.23, "↑ " + up),
+        (0.512, 0.23, "读取  " + metric_sample("diskRead")),
+        (0.751, 0.22, "写入  " + metric_sample("diskWrite")),
+    ):
+        font = _font(_fit_size(11, False, label, w * width, 8))
+        canvas.create_text(w*x, meter_top+dp(12), text=_fit(font,label,w*width),
+                           fill=colors["dim"], font=font, anchor="sw")
 
 
 def _fit_size(size_dp: float, medium: bool, text: str, max_width: float, min_dp: float) -> float:
@@ -742,13 +788,59 @@ def _fit_size(size_dp: float, medium: bool, text: str, max_width: float, min_dp:
     return min_dp
 
 
+def _draw_disk_rows(canvas, x, y, cw, ch, card, colors, title_color):
+    """Draw the speaker's default disk I/O view. Capacity mode is local to Android."""
+    left, right = x + dp(10), x + cw - dp(10)
+    text = colors.get("card_dim", colors["dim"])
+    title = _fit(_font(13), card.get("title") or "磁盘", right - left - dp(26))
+    canvas.create_text(left, y+dp(23), text=title, fill=title_color, font=_font(13), anchor="sw")
+    canvas.create_text(right, y+dp(23), text="I/O", fill=text, font=_font(10), anchor="se")
+    rows = (_LIVE.get("disks") or []) if _LIVE else [["C:", 76], ["D:", 90]]
+    rows = [row for row in rows if isinstance(row, (list, tuple)) and len(row) >= 2][:4]
+    if not rows:
+        canvas.create_text(left, y+dp(48), text="等待磁盘数据", fill=text, font=_font(11), anchor="sw")
+        return
+    gap = dp(4)
+    height = (ch - dp(41) - gap*(len(rows)-1)) / len(rows)
+    for i, row in enumerate(rows):
+        top = y + dp(32) + i*(height + gap)
+        bottom = top + height
+        _round_rect(canvas, x+dp(4), top, x+cw-dp(4), bottom, dp(8),
+                    "#424E63" if "card_dim" in colors else "#F0F4F9")
+        busy = row[1]
+        valid = type(busy) in (int, float) and 0 <= busy <= 100
+        pct = int(busy + .5) if valid else 0
+        color = card_value_paint(card, pct/100) if valid else text
+        center = (top + bottom - dp(6)) * .5
+        space = max(9, height/dp(1)-11)
+        label_font = _font(min(card_sub_size(card)+3, space*.52))
+        value_font = _font(min(card_value_size(card)*.6, space*.8), True)
+        canvas.create_text(left, center, text=str(row[0]), fill=text, font=label_font, anchor="w")
+        canvas.create_text(right, center, text=f"{pct}%" if valid else "—", fill=color,
+                           font=value_font, anchor="e")
+        _round_rect(canvas, left, bottom-dp(7), right, bottom-dp(3), dp(2), colors["meter_bg"])
+        if pct > 0:
+            end = left + max(dp(4), (right-left)*pct/100)
+            _round_rect(canvas, left, bottom-dp(7), end, bottom-dp(3), dp(2), color)
+
+
 def _draw_card(canvas: tk.Canvas, x: float, y: float, cw: float, ch: float, card: dict, colors: dict[str, str]) -> None:
     _round_rect(canvas, x, y, x + cw, y + ch, dp(12), colors["card"])
     title = str(card.get("title") or "")
     value = metric_sample(str(card.get("metric") or "cpu"))
     subs = [sub_metric_sample(key) for key in display_sub_metrics(card)]
     title_color = _hex(card.get("title_color")) or colors["dim"]
-    shift_t = 0.0 if not value or value == "—" else _bar_fill(value)
+    # Older profiles can carry either theme's default. Only remap at paint time.
+    if "card_title" in colors and title_color in ("#5A6B84", "#8FA0BE"):
+        title_color = colors["card_title"]
+    if card.get("metric") == "disks":
+        _draw_disk_rows(canvas, x, y, cw, ch, card, colors, title_color)
+        return
+    secondary = colors.get("card_dim", colors["dim"])
+    metric = str(card.get("metric") or "cpu")
+    if metric in ("disk", "diskGB") and title in ("磁盘", "D:", ""):
+        title = _LIVE.get("diskN") or "磁盘"
+    shift_t = _metric_level(metric)
     value_color = card_value_paint(card, shift_t)
     inner_w = max(dp(24), cw - dp(20))
     title_dp = _fit_size(13, False, title, inner_w, 9)
@@ -756,13 +848,21 @@ def _draw_card(canvas: tk.Canvas, x: float, y: float, cw: float, ch: float, card
     sub_dp = float(card_sub_size(card))
     for line in subs:
         sub_dp = _fit_size(sub_dp, False, line, inner_w, SUB_SIZE_MIN)
+    model = metric_sample(metric + "N") if metric in ("cpu", "gpu") else ""
+    if metric == "ram" and display_sub_metrics(card) == ["ramGB"]:
+        model = metric_sample("ramGB")
+        subs = []
+    split = metric == "gpu" and len(subs) <= 2
+    if metric == "gpu" and title == "GPU":
+        title = "显卡"
     bar_space = dp(16)
-    show_chart = bool(card.get("chart", True))
-    usable = y + ch - bar_space - (dp(40) if show_chart else 0)
+    chart_metric = str(card.get("chart_metric") or metric)
+    show_chart = bool(card.get("chart", True)) and is_chartable(chart_metric)
+    usable = y + ch - bar_space - (dp(43) if split else 0) - (dp(28) if show_chart else 0)
 
     def _layout() -> tuple[float, float, float]:
         title_y = y + dp(8) + dp(title_dp)
-        value_y = title_y + dp(4) + dp(value_dp)
+        value_y = title_y + dp(20 if model else 4) + dp(value_dp)
         sub_y = value_y
         for _line in subs:
             sub_y = sub_y + dp(3) + dp(sub_dp)
@@ -791,41 +891,67 @@ def _draw_card(canvas: tk.Canvas, x: float, y: float, cw: float, ch: float, card
     line_y = value_y
     for line in subs:
         line_y = line_y + dp(3) + dp(sub_dp)
-        canvas.create_text(x + dp(10), line_y, text=_fit(sub_font, line, inner_w), fill=colors["dim"], font=sub_font, anchor="sw")
+        canvas.create_text(x + dp(10), line_y, text=_fit(sub_font, line, inner_w), fill=secondary, font=sub_font, anchor="sw")
 
+    if model:
+        font = _font(_fit_size(11, False, model, inner_w, 8))
+        canvas.create_text(x+dp(10), title_y+dp(16), text=_fit(font, model, inner_w),
+                           fill=secondary, font=font, anchor="sw")
+    if split:
+        size = metric_sample("vramGB")
+        canvas.create_text(x+dp(10), sub_y+dp(17), text="显存  " + metric_sample("vram"),
+                           fill=colors["text"], font=_font(13,True), anchor="sw")
+        canvas.create_text(x+dp(10), sub_y+dp(36), text=_fit(_font(10),size,inner_w),
+                           fill=secondary, font=_font(10), anchor="sw")
+        sub_y += dp(43)
     if show_chart:
-        chart_top = (sub_y if subs else value_y) + dp(8)
+        chart_top = sub_y + dp(8)
         chart_bottom = y + ch - bar_space - dp(2)
         if chart_bottom - chart_top >= dp(18):
-            chart_metric = str(card.get("chart_metric") or "") or str(card.get("metric") or "cpu")
             _draw_spark(canvas, x + dp(10), chart_top, x + cw - dp(10), chart_bottom,
-                        value_color, hash(chart_metric) % 12)
+                        value_color, chart_metric)
 
     bar_top = y + ch - dp(14)
     bar_l, bar_r = x + dp(10), x + cw - dp(10)
     _round_rect(canvas, bar_l, bar_top, bar_r, bar_top + dp(7), dp(4), colors["meter_bg"])
-    fill = max(dp(6), (cw - dp(20)) * _bar_fill(value))
-    _round_rect(canvas, bar_l, bar_top, bar_l + fill, bar_top + dp(7), dp(4), value_color)
+    if shift_t > 0:
+        fill = max(dp(6), (cw - dp(20)) * shift_t)
+        _round_rect(canvas, bar_l, bar_top, bar_l + fill, bar_top + dp(7), dp(4), value_color)
+
+
+def _metric_level(key: str) -> float:
+    if not is_chartable(key) or key in ("plugW", "plugToday", "diskRead", "diskWrite"):
+        return 0.0
+    values = (_LIVE.get("history") or {}).get(key, [])
+    if values:
+        maximum = {"gpuW": 450, "netD": 5e6, "netU": 5e6}.get(key, 100)
+        return max(0.0, min(1.0, values[-1]/maximum))
+    if _LIVE:
+        return 0.0
+    return _bar_fill(metric_sample({"ramGB": "ram", "diskGB": "disk", "vramGB": "vram"}.get(key, key)))
 
 
 def _draw_spark(
-    canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, color: str, seed: int
+    canvas: tk.Canvas, x1: float, y1: float, x2: float, y2: float, color: str, key: str
 ) -> None:
-    n = 24
+    samples = (_LIVE.get("history") or {}).get(key, [])
+    if len(samples) < 2:
+        return
+    n = len(samples)
+    ceiling = max(1.0, max(samples) * 1.1)
     width = max(1.0, x2 - x1)
     height = max(1.0, y2 - y1)
     pts: list[float] = []
     fill: list[float] = [x1, y2]
     for i in range(n):
         t = i / (n - 1)
-        wave = 0.38 + 0.28 * math.sin(t * 4.4 + seed) + 0.1 * math.sin(t * 11.0 + seed * 1.7)
-        wave = max(0.06, min(0.94, wave))
+        wave = samples[i] / ceiling
         x = x1 + width * t
         y = y2 - height * wave
         pts.extend((x, y))
         fill.extend((x, y))
     fill.extend((x2, y2))
-    fill_color = color if len(color) != 7 else color + "33"
+    fill_color = color if len(color) != 7 else "#33" + color[1:]
     try:
         canvas.create_polygon(*fill, fill=fill_color, outline="")
     except tk.TclError:
@@ -833,13 +959,6 @@ def _draw_spark(
     canvas.create_line(
         *pts, fill=color, width=max(1, round(2 * _DP_SCALE)), smooth=True, capstyle="round", joinstyle="round"
     )
-
-
-def _draw_mute(canvas: tk.Canvas, rect: tuple[float, float, float, float], label: str, colors: dict[str, str]) -> None:
-    x1, y1, x2, y2 = rect
-    _round_rect(canvas, x1, y1, x2, y2, dp(12), colors["button"])
-    font = _font(16, medium=True)
-    canvas.create_text((x1 + x2) / 2.0, y1 + (y2 - y1) * 0.66, text=label, fill=colors["text"], font=font, anchor="s")
 
 
 def metric_labels() -> list[str]:
@@ -875,8 +994,8 @@ def close_session() -> None:
     global _session
     if _session is None:
         return
-    save_state(_session.state)
-    _session.emit(reset=False)
+    if _session._saving:
+        _session.flush_save()
     _session = None
 
 
@@ -895,6 +1014,7 @@ class HudSession:
 
     def apply_state(self, state: dict) -> None:
         self._remote = True
+        self._saving = False
         try:
             self.state = state
             self.notify()
@@ -921,10 +1041,22 @@ class HudSession:
         self.state["cards"][index]["title"] = str(text)[:8]
         self.touch()
 
+    def swap_cards(self, a: int, b: int) -> None:
+        if not (0 <= a < 4 and 0 <= b < 4) or a == b:
+            return
+        cards = self.state["cards"]
+        cards[a], cards[b] = cards[b], cards[a]
+        # Android addresses positions by key. Move content, keep position keys.
+        for i in (a, b):
+            cards[i]["key"] = DEFAULT_SLOTS[i][0]
+        self.touch()
+
     def set_metric_label(self, index: int, label: str) -> None:
         card = self.state["cards"][index]
         old_metric = str(card.get("metric") or DEFAULT_SLOTS[index][2])
         new_metric = metric_key(label)
+        if old_metric != new_metric:
+            card.pop("single_disk_metric", None)
         old_title = default_title_for(old_metric, DEFAULT_SLOTS[index][1])
         if str(card.get("title") or "") in {"", old_title, DEFAULT_SLOTS[index][1], "D:"}:
             card["title"] = default_title_for(new_metric, DEFAULT_SLOTS[index][1])
@@ -998,7 +1130,10 @@ class HudSession:
         self.touch()
 
     def reset(self) -> None:
+        previous = self.state.get("rev", 0)
         self.state = default_state(bool(self.state.get("light")))
+        self.state["rev"] = previous
+        self._saving = False
         bump_rev(self.state)
         save_state(self.state)
         self.notify()
@@ -1027,9 +1162,9 @@ class HudSession:
         self.flush_save()
 
     def flush_save(self) -> None:
-        self._saving = False
-        if self._remote:
+        if self._remote or not self._saving:
             return
+        self._saving = False
         bump_rev(self.state)
         save_state(self.state)
         self.emit(reset=False)

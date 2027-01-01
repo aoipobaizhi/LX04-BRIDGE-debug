@@ -1,0 +1,12 @@
+certifi==2026.11.20
+charset_normalizer==3.5.3
+colorama==0.4.6
+idna==3.22
+mijiaapi==5.0.0
+pillow==13.0.0
+pycryptodome==4.8.1
+qrcode==8.3.1
+requests==2.34.2
+tzdata==2026.6
+tzlocal==5.4.5
+urllib3==2.8.1

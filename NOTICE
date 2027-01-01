@@ -30,3 +30,9 @@ Third-party (unchanged upstream licenses):
   psutil — BSD-3-Clause
 
 MSI Afterburner, NVIDIA NVML, and AMD ADL are not redistributed.
+
+Personal fork (v179)
+
+  The standalone LX04-Plug helper in host/plug/ is licensed separately
+  under GPL-3.0-or-later. See host/plug/LICENSE, host/plug/BUILD.md
+  and host/plug/licenses/ for the helper and dependency notices.

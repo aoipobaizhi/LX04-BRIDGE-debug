@@ -1,4 +1,24 @@
-# LX04 PC Bridge
+# LX04 PC Bridge · 个人备份
+
+> **这是我的个人备份仓库，仅供本人使用。**
+>
+> 我在 `debug` 分支备份自己电脑和小爱触屏音箱 LX04 配套使用的代码与 APK。通用版本、正式发布和使用说明请看[上游项目 ndpyzwy-0w0/LX04-BRIDGE](https://github.com/ndpyzwy-0w0/LX04-BRIDGE)。
+
+## v179 自用版
+
+基于[上游 v143](https://github.com/ndpyzwy-0w0/LX04-BRIDGE/tree/v143) 继续修改。电脑端和音箱端均为 **v179**。此前的无线连接、多盘监测和修复记录保留在 [v142 的分支说明](https://github.com/aoipobaizhi/LX04-BRIDGE-debug/blob/12a0e62d15ab05863ce85402aa815cdde4c3e1e9/README.md)。
+
+- **状态卡片**　在电脑端打开「屏幕 → 卡片与背景 → 编辑卡片」。四个位置可以互换，每个位置可从 27 个指标中选一张卡片。卡片样式和背景同步后由音箱确认。
+- **硬盘监测**　主盘决定容量、活动率和底部读写速度。多盘卡片最多显示四个盘，可分别指定盘符。
+- **扩展桌面**　支持主屏镜像和独立扩展屏。扩展屏需要 Parsec 虚拟显示驱动。启用触控后，单指操作 Windows，双指横滑切屏，双指下滑返回详情。切回详情会保留虚拟屏，点「关闭扩展屏」才会主动移除。
+- **时钟与开机**　离线时显示壁纸时钟。开机按钮依赖已配置的小爱语音指令。电脑端可在登录时启动、缩至托盘并自动重连。
+- **米家插座**　可选的独立助手读取米家智能插座 4 的实时功率和今日用电量。[构建说明](host/plug/BUILD.md)和[许可](host/plug/LICENSE)单独保留。
+
+### 从备份恢复
+
+音箱安装 [v179 APK](dist/LX04-PC-Bridge.apk)。电脑端可按下方说明从源码运行或构建。仓库不包含 Windows 打包目录、签名私钥、设备配对信息或米家登录数据。换机后需重新配对，使用插座功能时需重新扫码。
+
+---
 
 **中文** · [English](README.en.md)
 
@@ -114,6 +134,6 @@ python build_apk.py --no-commit
 - [通信协议](protocol.md)
 - [合并前保留的项目说明](README-UPSTREAM.md)（历史参考；当前功能与路径以本页为准）
 
-原创代码采用 [Apache License 2.0](LICENSE)。第三方声明见 [NOTICE](NOTICE)，Lucide 图标许可见 [host/assets/LUCIDE-LICENSE.txt](host/assets/LUCIDE-LICENSE.txt)。VB-CABLE / Hi-Fi Cable 遵循 VB-Audio 自身许可。
+主项目采用 [Apache License 2.0](LICENSE)。独立的 [LX04-Plug](host/plug/BUILD.md) 采用 [GPL-3.0-or-later](host/plug/LICENSE)。第三方声明见 [NOTICE](NOTICE)，Lucide 图标许可见 [host/assets/LUCIDE-LICENSE.txt](host/assets/LUCIDE-LICENSE.txt)。VB-CABLE / Hi-Fi Cable 遵循 VB-Audio 自身许可。
 
 [切换到 English](README.en.md)

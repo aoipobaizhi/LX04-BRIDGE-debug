@@ -6,13 +6,20 @@ import array
 import ctypes
 import json
 import math
+import os
 import socket
+import subprocess
 import sys
 import threading
 import time
 import winreg
 from ctypes import wintypes
 from pathlib import Path
+
+# A separate per-session owner keeps the display alive when the UI exits.
+if __name__ == "__main__" and sys.argv[1:] == ["--display-keeper"]:
+    import display_keeper
+    raise SystemExit(display_keeper.main())
 
 from qt_ui import HostBridge, QtLoop, Var, apply_fluent_style, assets_dir, bind_qml_assets, qml_dir, register_hud_types
 
@@ -37,8 +44,11 @@ import hud_preview
 import pc_stats
 import protocol
 import screen_mirror
+import startup_task
 import toast_mirror
+from touch_route import TouchRoute
 import vb_cable
+import virtual_display
 import win_endpoint
 import win_mic
 import win_volume
@@ -209,14 +219,15 @@ _SINGLE_MUTEX = 0
 _ACTIVATE_EVENT = 0
 
 
-def _claim_single_instance(mutex_name: str = _MUTEX_NAME, event_name: str = _EVENT_NAME) -> bool:
+def _claim_single_instance(mutex_name: str = _MUTEX_NAME, event_name: str = _EVENT_NAME, *, activate: bool = True) -> bool:
     global _SINGLE_MUTEX, _ACTIVATE_EVENT
     mutex = _k32err.CreateMutexW(None, False, mutex_name)
     already = ctypes.get_last_error() == _ERROR_ALREADY_EXISTS
     event = _k32err.CreateEventW(None, True, False, event_name)
     if already:
         if event:
-            _k32err.SetEvent(event)
+            if activate:
+                _k32err.SetEvent(event)
             _k32err.CloseHandle(event)
         if mutex:
             _k32err.CloseHandle(mutex)
@@ -314,6 +325,8 @@ def _ui_metrics(sw: int, sh: int, dpi: float) -> dict[str, float | int]:
 
 
 class BridgeClient:
+    VIDEO_TIMEOUT = 2.0
+
     def __init__(self, on_event) -> None:
         self.on_event = on_event
         self.sock: socket.socket | None = None
@@ -329,6 +342,9 @@ class BridgeClient:
         self._toast_thread: threading.Thread | None = None
         self._send_lock = threading.Lock()
         self._video_lock = threading.Lock()
+        self._video_state = threading.Lock()
+        self._video_wait_since = None
+        self._video_last_seq = None
         self._toast_lock = threading.Lock()
         self._seq_lock = threading.Lock()
         self.generation = 0
@@ -347,21 +363,29 @@ class BridgeClient:
         sock.settimeout(8)
         self.sock = sock
         self.alive = True
+        self.hello = {}
+        self.status = {}
         self.seq = 0
         self._thread = threading.Thread(target=self._loop, args=(gen,), daemon=True)
         self._thread.start()
 
     def connect_video(self, host: str, port: int) -> None:
         self.close_video()
-        sock = socket.create_connection((host, port), timeout=5)
+        self._attach_video(socket.create_connection((host, port), timeout=5))
+
+    def _attach_video(self, sock: socket.socket) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024)
         except OSError:
             pass
-        sock.settimeout(None)
-        self.video_sock = sock
+        # No traffic in status mode is normal. A blocked write or an active
+        # stream without ACKs must not keep a broken video socket alive forever.
+        sock.settimeout(self.VIDEO_TIMEOUT)
+        with self._video_state:
+            self._video_wait_since = self._video_last_seq = None
+            self.video_sock = sock
         self._video_thread = threading.Thread(target=self._video_loop, args=(sock,), daemon=True, name="lx04-video-ack")
         self._video_thread.start()
 
@@ -392,10 +416,18 @@ class BridgeClient:
             except OSError:
                 pass
 
-    def close_video(self) -> None:
-        sock = self.video_sock
-        self.video_sock = None
+    def close_video(self, expected=None) -> None:
+        with self._video_state:
+            sock = self.video_sock
+            if expected is not None and expected is not sock:
+                return
+            self.video_sock = None
+            self._video_wait_since = self._video_last_seq = None
         if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
@@ -442,46 +474,78 @@ class BridgeClient:
     def toast_channel(self) -> str:
         return "17892" if self.toast_sock is not None else "17890"
 
-    def send_file(self, jpeg: bytes, slot: int) -> None:
-        if not jpeg or len(jpeg) > protocol.MAX_PAYLOAD:
-            return
-        flags = max(0, min(255, int(slot)))
-        self._send(protocol.encode(protocol.FILE, jpeg, flags=flags, seq=self._next_seq()))
+    def send_file(self, jpeg: bytes, slot: int, *, generation: int) -> bool:
+        if not jpeg or len(jpeg) > protocol.MAX_PAYLOAD or not 0 <= slot < 3:
+            return False
+        packet = protocol.encode(protocol.FILE, jpeg, flags=slot, seq=self._next_seq())
+        return self._send(packet, generation=generation)
+
+    def send_hud_bg(self, op: str, value: int, *, generation: int) -> bool:
+        if op == "select" and -1 <= value < 3:
+            command = {"cmd": "hud_bg", "op": "select", "slot": value}
+        elif op == "alpha" and 20 <= value <= 100:
+            command = {"cmd": "hud_opacity", "alpha": value}
+        else:
+            return False
+        packet = protocol.encode_json(protocol.CONTROL, command, seq=self._next_seq())
+        return self._send(packet, generation=generation)
 
     def send_play(self, pcm: bytes, muted: bool = False) -> None:
         flags = protocol.FLAG_MUTED if muted else 0
         self._send(protocol.encode(protocol.PLAY, pcm or b"", flags=flags, seq=self._next_seq()))
 
-    def send_video(self, jpeg: bytes) -> None:
+    def send_video(self, jpeg: bytes, seq: int, video_format=0) -> bool:
         if not jpeg or len(jpeg) > protocol.MAX_PAYLOAD:
-            return
+            return False
         sock = self.video_sock
         if sock is None:
-            return
+            return False
         try:
             with self._video_lock:
-                if self.video_sock is not sock:
-                    return
-                sock.sendall(protocol.encode(protocol.VIDEO, jpeg, seq=self._next_seq()))
+                with self._video_state:
+                    if self.video_sock is not sock:
+                        return False
+                    now = time.monotonic()
+                    if self._video_wait_since is None:
+                        self._video_wait_since = now
+                    elif now - self._video_wait_since >= self.VIDEO_TIMEOUT:
+                        raise TimeoutError("视频回执超时")
+                    self._video_last_seq = seq
+                sock.sendall(protocol.encode(protocol.VIDEO, jpeg, flags=int(video_format), seq=seq))
+                return True
         except OSError:
-            self.close_video()
+            self.close_video(sock)
+            return False
 
     def _video_loop(self, sock: socket.socket) -> None:
         try:
             while self.alive and sock is self.video_sock:
-                header = _read_exact(sock, protocol.HEADER.size)
+                header = _read_exact_idle(sock, protocol.HEADER.size, max_idle=self.VIDEO_TIMEOUT)
+                if header is None:
+                    with self._video_state:
+                        since = self._video_wait_since
+                    if since is not None and time.monotonic() - since >= self.VIDEO_TIMEOUT:
+                        break
+                    continue
                 decoded = protocol.try_decode_header(header)
                 if decoded is None:
                     break
                 msg_type, _flags, seq, _timestamp_ms, length = decoded
                 if length:
                     _read_exact(sock, length)
-                if msg_type == protocol.VIDEO_ACK:
+                if msg_type == protocol.VIDEO_ACK and self.video_sock is sock:
+                    with self._video_state:
+                        if self.video_sock is not sock:
+                            break
+                        if seq == self._video_last_seq:
+                            self._video_wait_since = None
+                        elif self._video_wait_since is not None:
+                            self._video_wait_since = time.monotonic()
                     self.on_event("video_ack", seq)
         except Exception:
             pass
-        if sock is self.video_sock:
-            self.close_video()
+        finally:
+            self.close_video(sock)
 
     def _toast_loop(self, sock: socket.socket) -> None:
         try:
@@ -507,18 +571,20 @@ class BridgeClient:
             self.seq = (self.seq + 1) & 0xFFFF
             return self.seq
 
-    def _send(self, data: bytes) -> None:
+    def _send(self, data: bytes, *, generation: int | None = None) -> bool:
         with self._send_lock:
             sock = self.sock
-            if sock is None:
-                return
+            if sock is None or (generation is not None and
+                                (generation != self.generation or not self.alive)):
+                return False
             try:
                 sock.sendall(data)
+                return sock is self.sock
             except OSError:
                 # 这里不能把 alive 置 False：失败的可能已经是上一代的 socket，
                 # 置 False 会顺手把刚建好的新连接一起判死（表现为"连上就断"）。
                 # 真的断了，读循环会自己发现并走 disconnected 流程。
-                pass
+                return False
 
     # 读到超时不一定代表掉线：音箱空闲时本来就不发帧，而 PING 以前只在
     # "读到一帧之后"才发，所以空闲 8 秒必掉线。改成超时就发 PING（音箱会回 PONG），
@@ -566,7 +632,9 @@ class BridgeClient:
                         buf.extend(piece)
                     payload = bytes(buf)
                 frame = protocol.Frame(msg_type, flags, seq, timestamp_ms, payload)
-                self._handle(frame)
+                if gen != self.generation or sock is not self.sock:
+                    break
+                self._handle(frame, gen)
                 now = time.monotonic()
                 if now - last_ping > 2:
                     last_ping = now
@@ -581,7 +649,7 @@ class BridgeClient:
                 self.alive = False
                 self.on_event("disconnected", "")
 
-    def _handle(self, frame: protocol.Frame) -> None:
+    def _handle(self, frame: protocol.Frame, generation=None) -> None:
         if frame.type == protocol.HELLO:
             self.hello = frame.json()
             self._send(protocol.encode_json(
@@ -598,7 +666,12 @@ class BridgeClient:
             self.on_event("status", self.status)
         elif frame.type == protocol.EVENT:
             try:
-                self.on_event("event", frame.json())
+                event = frame.json()
+                if isinstance(event, dict) and event.get("cmd") == "desktop_touch":
+                    if generation == self.generation:
+                        self.on_event("desktop_touch", (generation, event))
+                else:
+                    self.on_event("event", event)
             except Exception:
                 pass
         elif frame.type == protocol.PING:
@@ -652,6 +725,39 @@ class ChoiceDrop:
         self.bridge.set_labels(self.kind, self.labels)
 
 
+def _read_plug() -> dict:
+    """Read only the public meter snapshot. Account data stays in the helper."""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return {}
+    try:
+        with (Path(base) / "LX04-Bridge" / "plug" / "reading.json").open("rb") as f:
+            data = f.read(8193)
+        value = json.loads(data.decode("utf-8-sig")) if len(data) <= 8192 else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) and value.get("enabled") is True else {}
+
+
+def _plug_fields(reading: dict) -> dict:
+    if not reading:
+        return {}
+    fields = {"plugEnabled": True}
+    now = time.time()
+    sampled = reading.get("sampled")
+    if type(sampled) not in (int, float) or not 0 < sampled <= now:
+        return fields
+    watts = reading.get("watts")
+    age = now - sampled
+    if age < 30 and type(watts) in (int, float) and 0 <= watts <= 10000:
+        fields.update(plugW=watts, plugAge=int(age))
+    today = reading.get("today")
+    if (reading.get("today_date") == time.strftime("%Y-%m-%d", time.localtime(now))
+            and type(today) in (int, float) and 0 <= today <= 240):
+        fields["plugToday"] = today
+    return fields
+
+
 class HostApp:
     def __init__(self, root: QtLoop, bridge: HostBridge) -> None:
         self.root = root
@@ -671,9 +777,11 @@ class HostApp:
         self.play_peak = 0.0
         self.mic_enabled = Var(True)
         self.spk_enabled = Var(False)
+        self._audio_controls_rev = 0
         self.set_default_spk = Var(True)
         self.volume_sync = Var(False)
         self.pc_stats_enabled = Var(True)
+        self._plug = {}
         self.upside_down = Var(False)
         self.sys_rotation = Var(0)
         self.ui_hidden = Var(False)
@@ -686,7 +794,7 @@ class HostApp:
         self._yield_gate = win_endpoint.CaptureYield(idle_needed=3)
         self._xiaoai_watch_stop = threading.Event()
         self._xiaoai_watch_thread = None
-        self.autostart = Var(False)
+        self._login_busy = False
         self.minimize_to_tray = Var(False)
         self.disk_var = Var("")
         # 监视页磁盘卡片可同时显示最多 4 个盘的占用率；多盘时只出数字、不出折线。
@@ -695,10 +803,29 @@ class HostApp:
         self._disk_letters: list[str] = []
         self.monitor_var = Var("")
         self.quality_var = Var(screen_mirror.DEFAULT_QUALITY)
+        self.video_mode = "auto"
         self._saved_disk = ""
         self._saved_monitor = ""
         self._monitors: list[screen_mirror.Monitor] = []
         self.mirror = screen_mirror.ScreenSender(self._send_mirror_frame)
+        self._touch = TouchRoute(self)
+        self._mirror_wanted = False
+        self._viewing_desktop = False
+        self._desktop = None
+        self.desktop_options = {}
+        self._desktop_saved = ("", "")
+        self._desktop_change = 0
+        self._desktop_restoring = False
+        self._desktop_retry_at = 0.0
+        self._desktop_attempt = 0
+        self._desktop_close_id = self._desktop_retry_id = 0
+        self._desktop_peer = None
+        self._desktop_sync_at = 0.0
+        self._desktop_poll = 0.0
+        self._desktop_reading = False
+        self.desktop_error = ""
+        self._video_retry_at = 0.0
+        self._video_opening = False
         self._mirror_logged = False
         self.toast = toast_mirror.ToastSender(self._on_toast_change, self._on_toast_log)
         self._toast_logged = False
@@ -736,16 +863,27 @@ class HostApp:
         self._vol_ticks = 0
         self._stats_logged = False
         self._stats_busy = False
+        self._stats_revision = 0
         self._refreshing = False
         self._connecting = False
+        self._disconnecting = False
         self._connect_cancelled = False
+        self._connect_abort = threading.Event()
         self._last_stats: dict = {}
+        self._last_stats_at = 0.0
+        self._last_stats_generation = -1
         self._hud_need_reconcile = False
         self._hud_from_apk = False
+        self._hud_pending = None
+        self._hud_latest = 0
+        self._hud_wait_light = self._hud_wait_hidden = None
         self._hud_bg = {"sel": -1, "used": [False, False, False], "alpha": 100}
+        self._hud_bg_generation = -1
+        self._hud_bg_pending = None
+        self._hud_bg_note = ""
         self._hud_tk = None
         self._route_lock = threading.Lock()
-        self._route_gen = 0
+        self._route_gen = {"mic": 0, "speaker": 0}
         self._cable_key = None
         self._closing = False
         self._stop_lock = threading.Lock()
@@ -770,7 +908,43 @@ class HostApp:
             self._log("音频库未安装：在 host 目录执行  pip install -r requirements.txt")
         # 列表由后台线程填充（见 refresh_devices），先把界面交还给用户。
         self._routes_ready = True
+        try:
+            if virtual_display.retained():
+                self._open_desktop()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._log(f"检查保留的扩展屏失败: {exc}")
         self._boot()
+        self._poll_plug()
+        if self._plug:
+            self._launch_plug(setup=False)
+
+    def _launch_plug(self, setup: bool) -> None:
+        if getattr(sys, "frozen", False):
+            program = HOST_DIR / "LX04-Plug" / "LX04-Plug.exe"
+            command = [str(program)]
+        else:
+            program = HOST_DIR / "plug" / "plug_main.py"
+            command = [sys.executable, str(program)]
+        command += ["--setup" if setup else "--background", "--parent", str(os.getpid())]
+        try:
+            if not program.is_file():
+                raise FileNotFoundError
+            subprocess.Popen(command, cwd=str(program.parent), creationflags=subprocess.CREATE_NO_WINDOW,
+                             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            message = "无法启动米家插座助手，请检查 LX04-Plug 文件夹是否完整。"
+            self._log(message)
+            if setup:
+                self.bridge.showerror(message)
+
+    def _poll_plug(self) -> None:
+        if self._closing:
+            return
+        self._plug = _read_plug()
+        status = self._plug.get("status")
+        self.bridge.set_plug(_plug_fields(self._plug), status[:48] if isinstance(status, str) else "")
+        self.root.after(1000, self._poll_plug)
 
     def _ui(self, fn) -> None:
         try:
@@ -784,9 +958,10 @@ class HostApp:
     def _after_paint(self, fn) -> None:
         self.root.after_idle(fn)
 
-    def _spawn_route(self, fn) -> None:
-        self._route_gen += 1
-        gen = self._route_gen
+    def _spawn_route(self, fn, *, route="mic") -> None:
+        # A subsequent speaker change must not discard a queued mic stop.
+        gen = self._route_gen[route] = self._route_gen[route] + 1
+        generation = self.client.generation
 
         def work() -> None:
             import comtypes
@@ -794,7 +969,8 @@ class HostApp:
             comtypes.CoInitialize()
             try:
                 with self._route_lock:
-                    if gen != self._route_gen:
+                    if (gen != self._route_gen[route] or self._closing or not self.connected
+                            or self.client.generation != generation):
                         return
                     try:
                         fn()
@@ -835,7 +1011,6 @@ class HostApp:
         self.spk_enabled.set(bool(data.get("spk_enabled", False)))
         self.set_default_spk.set(bool(data.get("set_default_spk", True)))
         self.volume_sync.set(bool(data.get("volume_sync", False)))
-        self.disk_multi.set(bool(data.get("disk_multi", False)))
         extra = data.get("extra_disks")
         if isinstance(extra, list):
             self.extra_disks.set([str(x) for x in extra[:3]])
@@ -844,6 +1019,11 @@ class HostApp:
         self.sys_rotation.set(adb_usb.clamp_rotation(data.get("sys_rotation", 0)))
         self.ui_hidden.set(bool(data.get("ui_hidden", False)))
         self.light_theme.set(bool(data.get("light_theme", False)))
+        # Card metrics are authoritative. Older routes saved a separate flag.
+        state = hud_preview.live_state(bool(self.light_theme.get()))
+        self._disk_card_available, multi = hud_preview.disk_card_flags(state)
+        self._disk_rows_needed = any("disks" in hud_preview.display_sub_metrics(c) for c in state["cards"])
+        self.disk_multi.set(multi)
         self.toast_mirror.set(bool(data.get("toast_mirror", False)))
         self.xiaoai_yield.set(bool(data.get("xiaoai_yield", False)))
         self.minimize_to_tray.set(bool(data.get("minimize_to_tray", False)))
@@ -856,17 +1036,16 @@ class HostApp:
         self._saved_spk = str(data.get("speaker") or "")
         self._saved_disk = str(data.get("pc_disk") or "")
         self._saved_monitor = str(data.get("pc_monitor") or "")
+        self._desktop_saved = (str(data.get("desktop_size") or ""), str(data.get("desktop_scale") or ""))
         self.quality_var.set(screen_mirror.pick_quality(str(data.get("mirror_quality") or "")).key)
+        mode = data.get("video_mode")
+        self.video_mode = mode if mode in screen_mirror.VIDEO_MODES else (
+            "auto" if data.get("prefer_avc", True) else "jpeg")
         self.mirror.set_quality(self.quality_var.get())
-        on = _autostart_enabled()
-        self.autostart.set(on)
-        if on:
-            try:
-                _set_autostart(True)
-            except OSError:
-                pass
 
     def _boot(self) -> None:
+        self._startup_pending = True
+        self._hide_to_tray()
         # 启动扫描（隐藏端点 + adb 设备 + 音频端点 + 磁盘 + 显示器）统一走
         # refresh_devices 的后台线程；以前这里在 GUI 线程上重扫一遍，冷启动会
         # 白卡 1.7 秒，而 _boot_scan 又把同样的事做第二次。
@@ -894,6 +1073,10 @@ class HostApp:
             "pc_disk": self._selected_disk(),
             "pc_monitor": self._selected_monitor_key(),
             "mirror_quality": self.quality_var.get(),
+            "prefer_avc": self.video_mode != "jpeg",
+            "video_mode": self.video_mode,
+            "desktop_size": self._desktop_saved[0],
+            "desktop_scale": self._desktop_saved[1],
             "inject": self.inject_var.get(),
             "speaker": self.spk_dev_var.get(),
         }
@@ -1021,10 +1204,20 @@ class HostApp:
             return
         self._after_paint(self._mic_route_job)
 
+    def _push_audio_controls(self) -> None:
+        """Publish the selected controls without changing capture, playback or mute."""
+        if not self.connected:
+            return
+        mask = (1 if self.mic_enabled.get() else 0) | (2 if self.spk_enabled.get() else 0)
+        # GUI sends are asynchronous. A late earlier click must not replace the latest one.
+        self._audio_controls_rev += 1
+        self.client.send_control("audio_controls", mask=mask, rev=self._audio_controls_rev)
+
     def _mic_route_job(self) -> None:
         self._save_routes()
         if not self.connected:
             return
+        self._push_audio_controls()
         on = bool(self.mic_enabled.get())
         inject = self._selected_inject()
         self._spawn_route(lambda: self._apply_mic_route(on=on, inject=inject))
@@ -1038,6 +1231,7 @@ class HostApp:
         self._save_routes()
         if not self.connected:
             return
+        self._push_audio_controls()
         on = bool(self.spk_enabled.get())
         set_default = bool(self.set_default_spk.get())
         mic_on = bool(self.mic_enabled.get())
@@ -1050,7 +1244,8 @@ class HostApp:
                 set_default=set_default,
                 inject=inject,
                 mic_on=mic_on,
-            )
+            ),
+            route="speaker",
         )
 
     def _on_upside_down_change(self) -> None:
@@ -1111,6 +1306,7 @@ class HostApp:
     def _push_ui_hidden(self) -> None:
         hidden = bool(self.ui_hidden.get())
         if self.connected:
+            self._hud_wait_hidden = (hidden, time.monotonic() + 2)
             self.client.send_control("hide_ui", on=hidden)
         target = self._adb_target()
         if not target:
@@ -1144,7 +1340,9 @@ class HostApp:
     def _push_light_theme(self) -> None:
         if not self.connected:
             return
-        self.client.send_control("light_theme", on=bool(self.light_theme.get()))
+        light = bool(self.light_theme.get())
+        self._hud_wait_light = (light, time.monotonic() + 2)
+        self.client.send_control("light_theme", on=light)
 
     def _on_disk_change(self) -> None:
         if not self._routes_ready:
@@ -1153,8 +1351,58 @@ class HostApp:
 
     def _disk_job(self) -> None:
         self._save_routes()
-        if self.connected and self.pc_stats_enabled.get():
-            self._spawn_stats(force=True)
+        self._refresh_disk_data()
+
+    def _refresh_disk_data(self) -> None:
+        self._stats_revision += 1
+        revision = self._stats_revision
+
+        def refresh():
+            if (self._closing or revision != self._stats_revision
+                    or not self.connected or not self.pc_stats_enabled.get()):
+                return
+            if self._stats_busy:
+                self.root.after(100, refresh)
+            else:
+                self._spawn_stats(force=True)
+
+        refresh()
+
+    def set_disk_multi(self, on: bool) -> None:
+        state = hud_preview.live_state(bool(self.light_theme.get()))
+        if not hud_preview.toggle_disk_card(state, bool(on)):
+            self._sync_disk_card(state)
+            return
+        hud_preview.replace_state(state)
+        self._push_hud_style()
+        self._sync_disk_card(state)
+        self._save_routes()
+
+    def _sync_disk_card(self, state: dict) -> None:
+        available, multi = hud_preview.disk_card_flags(state)
+        rows = any("disks" in hud_preview.display_sub_metrics(c) for c in state["cards"])
+        changed = multi != self.disk_multi.get() or rows != getattr(self, "_disk_rows_needed", False)
+        if not changed and available == self._disk_card_available:
+            return
+        self._disk_card_available = available
+        self._disk_rows_needed = rows
+        self.disk_multi.set(multi)
+        self.bridge.diskMultiChanged.emit()
+        if changed:
+            self._refresh_disk_data()
+
+    def _disk_slots(self, primary: str) -> list[str]:
+        # Empty means automatic (including old profiles), "-" disables one slot.
+        names = [str(name).strip()[:2].upper() for name in (self.extra_disks.get() or [])[:3]]
+        drives = getattr(self, "_disk_letters", [])
+        auto = iter(d for d in drives if d != primary and d not in names)
+        slots = [primary]
+        for name in (names + [""] * 3)[:3]:
+            if not name or name in slots:
+                name = next(auto, "")
+            if name and name != "-" and name not in slots and (not drives or name in drives):
+                slots.append(name)
+        return slots
 
     def _selected_disk(self) -> str:
         label = (self.disk_var.get() or "").strip()
@@ -1198,6 +1446,9 @@ class HostApp:
         previous = self._selected_monitor_key() or getattr(self, "_saved_monitor", "")
         try:
             monitors = screen_mirror.list_monitors()
+            lease = getattr(self, "_desktop", None)
+            if lease and lease.key:
+                monitors = [monitor for monitor in monitors if monitor.key != lease.key]
         except Exception:
             monitors = []
         labels = [item.label() for item in monitors]
@@ -1216,6 +1467,21 @@ class HostApp:
             self.monitor_var.set(str(data["chosen"]))
         if data.get("key"):
             self._saved_monitor = str(data["key"])
+
+    def refresh_screen_sources(self) -> None:
+        chosen = self._selected_disk(), self._selected_monitor_key()
+        def finish(result):
+            if self._closing:
+                return
+            disks, monitors = result
+            if chosen[0] == self._selected_disk():
+                self._apply_disks(disks)
+                self._on_disk_change()
+            if chosen[1] == self._selected_monitor_key():
+                self._apply_monitors(monitors)
+                if chosen[1] != self._selected_monitor_key():
+                    self._on_monitor_change()
+        self._run_in_worker("lx04-screen-sources", lambda: (self._gather_disks(), self._gather_monitors()), finish)
 
     def _refresh_disks(self) -> None:
         self._apply_disks(self._gather_disks())
@@ -1237,7 +1503,7 @@ class HostApp:
 
     def _monitor_job(self) -> None:
         self._save_routes()
-        if self.mirror.running():
+        if self.mirror.running() and not self._viewing_desktop:
             self._start_mirror(restart=True)
 
     def _on_quality_change(self) -> None:
@@ -1251,10 +1517,14 @@ class HostApp:
         self._save_routes()
         self._log("镜像码率: " + preset.key)
 
-    def _send_mirror_frame(self, jpeg: bytes) -> None:
+    def _send_mirror_frame(self, jpeg: bytes, seq: int, video_format=0) -> bool:
         if not self.connected or not self.mirror.running() or self.toast.showing():
-            return
-        self.client.send_video(jpeg)
+            return False
+        return self.client.send_video(jpeg, seq, video_format)
+
+    def _send_cursor(self, x, y, shape, extended, **art):
+        if self.connected and self.mirror.running() and self._viewing_desktop == extended:
+            self.client.send_control("cursor", x=x, y=y, shape=shape, extended=extended, **art)
 
     def _on_toast_log(self, line: str) -> None:
         try:
@@ -1296,20 +1566,35 @@ class HostApp:
         self._toast_logged = False
         self.mirror.resume()
 
-    def _on_autostart_change(self) -> None:
-        if not self._routes_ready:
+    def login_startup(self, mode=None, delay=0):
+        """Read or modify only this user's startup settings, outside the UI thread."""
+        if self._login_busy or self._closing:
             return
-        self._after_paint(self._autostart_job)
+        self._login_busy = True
+        self.bridge.set_login_state(dict(self.bridge.loginState, busy=True, error=""))
 
-    def _autostart_job(self) -> None:
-        want = bool(self.autostart.get())
-        try:
-            _set_autostart(want)
-        except OSError as exc:
-            self.autostart.set(_autostart_enabled())
-            self._log("开机自启动设置失败: " + str(exc))
-            return
-        self._log("开机自启动: " + ("已开启，登录 Windows 后自动打开上位机" if want else "已关闭"))
+        def work():
+            try:
+                return _login_settings(mode, delay)
+            except Exception as exc:
+                error = str(exc) if isinstance(exc, (RuntimeError, ValueError)) else "无法访问 Windows 任务计划，请检查权限或服务状态"
+                try:
+                    actual = _login_settings()
+                except Exception:
+                    actual = {"mode": "unknown", "delay": 0}
+                return dict(actual, error=error)
+
+        def finish(state):
+            self._login_busy = False
+            if self._closing:
+                return
+            self.bridge.set_login_state(state)
+            if state.get("error"):
+                self._log("登录启动设置失败: " + state["error"])
+            elif mode is not None:
+                self._log("登录启动设置已更新 · " + state["message"])
+
+        self._run_in_worker("lx04-login", work, finish)
 
     def _on_tray_pref_change(self) -> None:
         if not self._routes_ready:
@@ -1377,38 +1662,336 @@ class HostApp:
         except Exception as exc:
             self._log("系统弹窗同步失败: " + str(exc))
 
-    def _apply_mirror_request(self, on: bool) -> None:
-        if on and self.connected:
-            if not self.mirror.running():
-                self._start_mirror()
+    def _recover_video(self) -> None:
+        # Always reconnect to the active peer (LAN or local ADB tunnel).
+        main = self.client.sock
+        if main is None or self._video_opening or time.monotonic() < self._video_retry_at:
             return
-        if self.mirror.running():
+        self._video_opening = True
+
+        def finish(sock, error):
+            self._video_opening = False
+            if (main is not self.client.sock or self._closing or not self.connected
+                    or not self._mirror_wanted or self.client.video_sock is not None):
+                if sock is not None:
+                    sock.close()
+                return
+            if sock is None:
+                self._video_retry_at = time.monotonic() + 2
+                self._log("屏幕通道未打开: " + error)
+                return
+            self.client._attach_video(sock)
+            # A new H.264 transport needs an IDR even on a stationary desktop.
+            # Recreate only the sender, leaving the monitor and audio intact.
+            self._start_mirror(restart=True)
+
+        def open_socket():
+            try:
+                sock = socket.create_connection((main.getpeername()[0], protocol.VIDEO_PORT), timeout=4)
+            except OSError as exc:
+                self._ui(lambda reason=str(exc): finish(None, reason))
+                return
+            self._ui(lambda: finish(sock, ""))
+
+        threading.Thread(target=open_socket, daemon=True, name="lx04-video-reconnect").start()
+
+    def request_display(self, mode: str) -> None:
+        if mode == "close_extended" and not self.connected:
+            self._release_desktop()
+            return
+        if not self.connected or mode not in ("status", "mirror", "extended", "close_extended"):
+            return
+        if mode != "close_extended" and hasattr(self, "ui_hidden") and self.ui_hidden.get():
+            self.ui_hidden.set(False)
+            self._save_routes()
+            self._push_ui_hidden()
+        if mode == "extended" and self._viewing_desktop and self.desktop_error:
+            self._desktop_attempt = 0
+            self._recover_desktop()
+        self.client.send_control("screen_mode", mode=mode, reveal=mode != "close_extended")
+
+    def _pause_desktop(self):
+        self._touch.reset()
+        # Disconnecting the peer is not consent to remove a Windows display.
+        self._mirror_wanted = self._viewing_desktop = False
+        self._desktop_retry_at = 0.0
+        self._desktop_attempt = 0
+        self._desktop_reading = False
+        self._desktop_peer = None
+
+    def _release_desktop(self):
+        self._touch.reset()
+        # Only explicit close actions may retire the per-session keeper.
+        lease, self._desktop = self._desktop, None
+        if self._viewing_desktop:
             self.mirror.stop()
+            self._mirror_wanted = False
+        self._viewing_desktop = False
+        self.desktop_options = {}
+        self._desktop_change = 0
+        self._desktop_restoring = self._desktop_reading = False
+        self._desktop_attempt = 0
+        self._desktop_retry_at = 0.0
+        self.desktop_error = ""
+        if lease is None or not lease.close():
+            # Explicit close can arrive while binding to an existing holder.
+            virtual_display.close_retained()
+        if self.connected:
+            self.client.send_control("desktop_state", active=False)
+        self._log("已关闭扩展屏")
+
+    def _desktop_problem(self, reason):
+        self._touch.reset()
+        if not self._desktop or self._closing:
+            return
+        if self._viewing_desktop and self.mirror.running():
+            self.mirror.stop()
+        self.desktop_error = str(reason) or "暂时找不到扩展屏"
+        self._desktop_retry_at = 0.0
+        self._log("扩展屏连接失败: " + self.desktop_error)
+        if self.connected and self._viewing_desktop and self._mirror_wanted:
+            delay = (1, 3, 8, 15, 30)[min(self._desktop_attempt, 4)]
+            self._desktop_attempt += 1
+            self._desktop_retry_at = time.monotonic() + delay
+            self.client.send_control("mirror_info", title=f"扩展屏暂不可用，{delay} 秒后重试",
+                                     extended=True, desktopError=True)
+
+    def _open_desktop(self):
+        if self._desktop is not None:
+            return
+        self._desktop = virtual_display.Lease()
+        self._desktop_attempt = 0
+        self._recover_desktop(initial=True)
+
+    def _recover_desktop(self, initial=False):
+        lease = self._desktop
+        if not lease or self._closing or self._desktop_restoring:
+            return
+        self._desktop_restoring = True
+        self._desktop_retry_at = 0.0
+        self._desktop_reading = False
+        self.desktop_error = ""
+        saved = self._desktop_saved
+        if self.connected and self._viewing_desktop:
+            self.client.send_control("mirror_info", extended=True,
+                                     title="正在准备扩展桌面…" if initial else "正在重新连接扩展屏…")
+
+        def finish(error):
+            if lease is not self._desktop or self._closing:
+                return  # a superseded attempt cannot change or close the new display
+            self._desktop_restoring = False
+            if error or not lease.key or not lease.current:
+                self._desktop_problem(error or "未找到独立扩展屏")
+                return
+            self._publish_desktop(lease.current)
+            if self.connected and self._viewing_desktop and self._mirror_wanted:
+                self._start_mirror()
+
+        def worker():
+            try:
+                (lease.open if initial else lease.recover)(*saved)
+            except Exception as exc:
+                self._ui(lambda msg=str(exc): finish(msg))
+            else:
+                self._ui(lambda: finish(""))
+
+        threading.Thread(target=worker, daemon=True, name="lx04-desktop").start()
+
+    def _poll_desktop(self):
+        if not self._desktop or not self.connected or self._closing or self._desktop_restoring:
+            return
+        now = time.monotonic()
+        if self._desktop_retry_at and self._viewing_desktop and now >= self._desktop_retry_at:
+            self._recover_desktop()
+        elif self.desktop_options and not self.desktop_error and now >= self._desktop_poll:
+            self.change_desktop()
+
+    def _desktop_status(self, data):
+        # A status snapshot may come from a freshly launched phone process.
+        # Only a fresh explicit command is allowed to remove the retained display.
+        if not self.connected or self._closing:
+            return
+        generation = self.client.generation
+        if generation != self._desktop_peer:
+            self._desktop_peer = generation
+            self._desktop_change = 0
+            self._desktop_retry_id = self._desktop_close_id = 0
+            self._desktop_sync_at = 0.0
+        on = bool(data.get("screenMirror"))
+        extended = on and bool(data.get("virtualDesktop"))
+        active = bool(data.get("desktopActive"))
+        close = data.get("desktopClose")
+        if type(close) is int and close > self._desktop_close_id and not active and not extended:
+            self._desktop_close_id = close
+            self._release_desktop()
+        self._apply_mirror_request(on, extended, active)
+        self._touch.sync()
+        if self._desktop and not active and time.monotonic() >= self._desktop_sync_at:
+            self.client.send_control("desktop_state", active=True)
+            self._desktop_sync_at = time.monotonic() + 2
+        retry = data.get("desktopRetry")
+        if extended and type(retry) is int and retry > self._desktop_retry_id:
+            self._desktop_retry_id = retry
+            if self.desktop_error:
+                self._desktop_attempt = 0
+                self._recover_desktop()
+        request = data.get("desktopRequest")
+        if (self._desktop and self.desktop_options and not self.desktop_options.get("busy")
+                and isinstance(request, dict)):
+            seq = request.get("id")
+            if isinstance(seq, int) and seq > self._desktop_change:
+                self._desktop_change = seq
+                self.change_desktop(str(request.get("field", "")), str(request.get("value", "")))
+
+    def _publish_desktop(self, options):
+        self.desktop_options = options
+        self._desktop_poll = time.monotonic() + 3
+        if self.connected:
+            self.client.send_control("desktop_options", **options)
+        if options.get("busy"):
+            return
+        saved = (options.get("size", ""), options.get("scale", ""))
+        if not saved[1] and saved[0] == self._desktop_saved[0]:
+            saved = self._desktop_saved
+        if saved[0] and not options.get("note") and saved != self._desktop_saved:
+            self._desktop_saved = saved
+            self._save_routes()
+        if options.get("note"):
+            self._log("扩展桌面: " + options["note"])
+
+    def change_desktop(self, field="", value=""):
+        lease = self._desktop
+        current = self.desktop_options
+        if (not lease or self._desktop_restoring or not current or current.get("busy") or self.desktop_error
+                or not self.connected or self._closing):
+            return
+        if field:
+            if field not in ("size", "scale") or value not in current.get(field + "s", []):
+                self._publish_desktop(dict(current, note="该档位不可用，请重新选择"))
+                return
+            self._touch.reset()
+            self._publish_desktop(dict(current, busy=True, note="正在应用…"))
+        else:
+            if self._desktop_reading:
+                return
+            self._desktop_reading = True
+            self._desktop_poll = time.monotonic() + 3
+
+        def work():
+            try:
+                return lease.configure(**{field: value}) if field else lease.settings()
+            except Exception as exc:
+                try:
+                    actual = lease.settings()
+                except Exception:
+                    return {"lost": str(exc)}
+                return dict(actual, note=str(exc))
+
+        def finish(options):
+            if lease is not self._desktop or self._closing or self._desktop_restoring:
+                return
+            if not field:
+                self._desktop_reading = False
+                if current is not self.desktop_options or current == options:
+                    return
+            if "lost" in options:
+                self._desktop_problem(options["lost"])
+                return
+            self._publish_desktop(options)
+            if self.connected and self._viewing_desktop and (field or current.get("size") != options.get("size")):
+                self.client.send_control("mirror_info", extended=True, title="扩展桌面  " + options.get("size", ""))
+
+        self._run_in_worker("lx04-desktop-settings", work, finish)
+
+    def _apply_mirror_request(self, on: bool, extended: bool = False,
+                              desktop_active: bool = False) -> None:
+        # The selected video source and the lifetime of the monitor are independent.
+        # desktopActive is advisory. An app restart can reset it while Windows is still using the display.
+        if not self.connected or self._closing:
+            return
+        previous = self._viewing_desktop
+        was_active = self._mirror_wanted or self.mirror.running()
+        self._mirror_wanted = on
+        self._viewing_desktop = on and extended
+        if previous and not self._viewing_desktop:
+            self._touch.reset()
+        if self.mirror.running() and (not on or previous != self._viewing_desktop):
+            self.mirror.stop()
+        if self._viewing_desktop:
+            if self._desktop is None:
+                self._open_desktop()
+                return
+            if self._desktop_restoring:
+                return
+            if self.desktop_error:
+                if not previous:
+                    self._desktop_attempt = 0
+                    self._recover_desktop()
+                return
+            if not previous and self.desktop_options:
+                self.client.send_control("desktop_options", **self.desktop_options)
+        else:
+            self._desktop_retry_at = 0.0
+            self._desktop_attempt = 0
+        if on:
+            if not self.mirror.running() or self.client.video_sock is None:
+                self._start_mirror()
+        elif was_active:
             self._mirror_logged = False
-            self._log("屏幕镜像已关闭，已停止推画面")
+            self._log("已切回状态监视，扩展屏保留" if self._desktop else "已停止桌面传输")
             if self.pc_stats_enabled.get():
                 self._spawn_stats(force=True)
 
     def _start_mirror(self, restart: bool = False) -> None:
-        if not self.connected:
+        if not self.connected or not self._mirror_wanted:
             return
+        lease = self._desktop if self._viewing_desktop else None
+        if self._viewing_desktop and (self._desktop_restoring or not lease or not self.desktop_options or not lease.key or self.desktop_error):
+            return
+        self._touch.reset()
         if self.client.video_sock is None:
-            try:
-                self.client.connect_video("127.0.0.1", protocol.VIDEO_PORT)
-            except Exception as exc:
-                self._log("屏幕通道未打开: " + str(exc))
+            self._recover_video()
+            return
+        if not lease:
+            self._refresh_monitors()
+        key = lease.key if lease else self._selected_monitor_key()
+        self.mirror.send_cursor = self._send_cursor if self.client.hello.get("cursorOverlay") is True else None
+        self.mirror.cursor_art = self.client.hello.get("cursorSprite") is True
+        self.mirror.tag_source = self.client.hello.get("videoSource") is True
+        self.mirror.video_format = lambda: screen_mirror.choose_codec(
+            self.video_mode, self.client.hello, self.client.status, self.mirror.blocked_codecs)
+        self.mirror.motion_link = None
+        if self.client.hello.get("cursorMotion") is True:
+            peer = None
+            if self.transport.get() == "wifi" and self.client.sock:
+                try:
+                    peer = self.client.sock.getpeername()[0]
+                except OSError:
+                    pass
+            self.mirror.motion_link = (peer, lambda: self.client.status.get("cursorUdp") is True)
+        try:
+            chosen = self.mirror.start(key, extended=bool(lease))
+        except Exception as exc:
+            if lease:
+                self._desktop_problem(str(exc))
                 return
-        self._refresh_monitors()
-        chosen = self.mirror.start(self._selected_monitor_key())
+            raise
         self._mirror_logged = False
         if chosen is None:
-            self._log("屏幕镜像失败: " + (self.mirror.error or "没有可用的显示器"))
+            self._log("屏幕传输失败: " + (self.mirror.error or "没有可用的显示器"))
+            if lease:
+                self._desktop_problem(self.mirror.error or "未找到扩展屏")
             return
-        self.monitor_var.set(chosen.label())
-        self._saved_monitor = chosen.key
-        self.client.send_control("mirror_info", title=chosen.label())
-        self._save_routes()
-        self._log(("屏幕镜像已切换到: " if restart else "屏幕镜像: ") + chosen.label())
+        if lease:
+            self._desktop_retry_at = 0.0
+            self.client.send_control("mirror_info", title=f"扩展桌面  {chosen.width}×{chosen.height}", extended=True)
+            self._log("扩展桌面已开启: " + chosen.label())
+        else:
+            self.monitor_var.set(chosen.label())
+            self._saved_monitor = chosen.key
+            self.client.send_control("mirror_info", title=chosen.label(), extended=False)
+            self._save_routes()
+            self._log(("屏幕镜像已切换到: " if restart else "屏幕镜像: ") + chosen.label())
 
     def _on_pc_stats_change(self) -> None:
         if not self._routes_ready:
@@ -1416,22 +1999,36 @@ class HostApp:
         self._after_paint(self._pc_stats_job)
 
     def _pc_stats_job(self) -> None:
+        self._stats_revision += 1
         self._save_routes()
+        if self._last_stats:
+            self._last_stats = {}
+            self.bridge.set_stats({})
+            self.pc_line.configure(text="")
         if not self.pc_stats_enabled.get():
             self.pc_line.configure(text="电脑状态：已关闭，音箱屏幕只显示桥接信息。")
+            if self.connected:
+                self._send_stats_keepalive()
             return
         if self.connected:
             self._spawn_stats(force=True)
+
+    def _expire_stats(self) -> None:
+        if not self._last_stats:
+            return
+        if (self.connected and self._last_stats_generation == self.client.generation
+                and time.monotonic() - self._last_stats_at < 12):
+            return
+        self._last_stats = {}
+        self.bridge.set_stats({})
+        self.pc_line.configure(text="等待读取电脑状态…" if self.connected else "")
 
     def _spawn_stats(self, force: bool = False) -> None:
         if not self.connected:
             return
         want_full = bool(self.pc_stats_enabled.get()) and (force or not self.mirror.running())
         if not want_full:
-            try:
-                self.client.send_control("pc_stats", **pc_stats.clock_fields())
-            except Exception:
-                pass
+            self._send_stats_keepalive()
             return
         if self._stats_busy:
             self._send_stats_keepalive()
@@ -1440,38 +2037,54 @@ class HostApp:
         disk = self._selected_disk()
         threading.Thread(
             target=self._push_pc_stats,
-            kwargs={"force": force, "disk": disk},
+            kwargs={"force": force, "disk": disk, "generation": self.client.generation,
+                    "revision": self._stats_revision},
             daemon=True,
             name="lx04-stats",
         ).start()
 
-    def _push_pc_stats(self, force: bool = False, disk: str | None = None) -> None:
+    def _push_pc_stats(self, *, force: bool, disk: str, generation: int, revision: int) -> None:
+        def current():
+            return (self.connected and not self._closing and self.pc_stats_enabled.get()
+                    and self.client.generation == generation and self._stats_revision == revision)
+
         try:
-            if not self.connected:
+            if not current():
                 return
             if self.mirror.running() and not force:
                 return
+            sampled = time.monotonic()
             snap = pc_stats.snapshot(disk or "C:")
+            busy = pc_stats.apply_argus(snap)
+            if not current():
+                return
             payload = {key: value for key, value in snap.items() if value is not None and value != ""}
-            if self.disk_multi.get() or self._disk_card_in_style():
-                primary = (self.disk_var.get() or disk or "C:")
-                slots = [primary] + [x for x in (self.extra_disks.get() or []) if x]
-                if len(slots) < 4:
-                    # 没手动选满就用其它固定盘补齐：音箱上把卡片改成"多盘"后立刻就有数据
-                    for letter in (getattr(self, "_disk_letters", None) or []):
-                        if len(slots) >= 4:
-                            break
-                        if all(str(x).upper()[:2] != letter for x in slots):
-                            slots.append(letter)
-                rows = pc_stats.drive_rows(slots)
-                if rows:
-                    # 数组形式：[[盘符, 占用%], ...]，最多 4 组
-                    payload["disks"] = rows
-            self._last_stats = payload
+            primary = snap.get("diskN") or disk or "C:"
+            multiple = self.disk_multi.get() or getattr(self, "_disk_rows_needed", False)
+            slots = self._disk_slots(primary) if multiple else [primary]
+            rows = pc_stats.drive_rows(slots, snap)
+            for row in rows:
+                if row[0] in busy:
+                    row[1] = busy[row[0]]
+                if row[0] == primary and row[1] >= 0:
+                    snap["diskIo"] = payload["diskIo"] = row[1]
+            if multiple:
+                payload["disks"] = rows
+            if not current() or time.monotonic() - sampled >= 12:
+                return
+            payload.update(pc_stats.clock_fields())
+            payload.update(_plug_fields(getattr(self, "_plug", {})))
             self.client.send_control("pc_stats", **payload)
-            line = pc_stats.format_line(snap)
-            payload_ui = dict(payload)
-            self._ui(lambda t=line, s=payload_ui: (self.pc_line.configure(text=t), self.bridge.set_stats(s)))
+            source = snap.get("source", "Windows")
+            line = source + " · " + pc_stats.format_line(snap)
+            def publish():
+                if current() and time.monotonic() - sampled < 12:
+                    self._last_stats = payload
+                    self._last_stats_at = sampled
+                    self._last_stats_generation = generation
+                    self.pc_line.configure(text=line)
+                    self.bridge.set_stats(payload)
+            self._ui(publish)
             if not self._stats_logged:
                 self._stats_logged = True
                 extra = ""
@@ -1480,22 +2093,18 @@ class HostApp:
                 self._log("已向音箱发送电脑状态" + extra)
         except Exception as exc:
             err = str(exc)
-            self._ui(lambda t=err: self.pc_line.configure(text="电脑状态读取失败: " + t))
+            self._ui(lambda t=err: current() and self.pc_line.configure(text="电脑状态读取失败: " + t))
             if force:
                 self._log("电脑状态: " + err)
         finally:
             self._stats_busy = False
 
     def _send_stats_keepalive(self) -> None:
-        last = self._last_stats
-        if not last:
-            try:
-                self.client.send_control("pc_stats", **pc_stats.clock_fields())
-            except Exception:
-                pass
-            return
-        payload = dict(last)
-        payload.update(pc_stats.clock_fields())
+        # A clock tick is not a fresh hardware sample. Replaying cached
+        # measurements would indefinitely extend the speaker's 12 s timeout.
+        payload = pc_stats.clock_fields()
+        if not self.pc_stats_enabled.get():
+            payload["enabled"] = False
         try:
             self.client.send_control("pc_stats", **payload)
         except Exception:
@@ -1572,9 +2181,13 @@ class HostApp:
             on = bool(self.mic_enabled.get())
         if not on:
             self._stop_xiaoai_watch()
+            # Stopping the Windows sink alone leaves AudioRecord running on
+            # Wi-Fi and on the USB fallback path. Stop the sender first.
+            self._apk_mic = False
+            if self.connected:
+                self.client.send_control("stop_mic")
             self.hw.stop(*self._hw_stop_args())
             self.sink.stop()
-            self._apk_mic = False
             self._release_xiaoai_mic(log=True)
             self._set_xiaoai_idle(False)
             self._log("已关闭麦克风通路")
@@ -1756,39 +2369,136 @@ class HostApp:
 
     def _on_hud_bg_status(self, data: dict) -> None:
         payload = data.get("hudBg")
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or not self.connected:
             return
-        used = payload.get("used") or []
-        flags = []
-        for i in range(3):
-            flags.append(bool(used[i]) if i < len(used) else False)
-        try:
-            sel = int(payload.get("sel", -1))
-        except (TypeError, ValueError):
-            sel = -1
-        try:
-            alpha = int(payload.get("alpha", 100))
-        except (TypeError, ValueError):
-            alpha = 100
-        self._hud_bg = {"sel": sel, "used": flags, "alpha": alpha}
+        used, sel, alpha = payload.get("used"), payload.get("sel"), payload.get("alpha", 100)
+        # Never treat an incomplete or malformed directory as three empty slots.
+        if (not isinstance(used, list) or len(used) != 3 or not all(type(x) is bool for x in used)
+                or type(sel) is not int or not -1 <= sel < 3 or (sel >= 0 and not used[sel])
+                or type(alpha) is not int or not 20 <= alpha <= 100):
+            return
+        version = payload.get("version")
+        if type(version) is not int or version < 0:
+            version = None
+        state = dict(sel=sel, used=list(used), alpha=alpha, version=version)
+        if self.client.generation != self._hud_bg_generation:
+            self._hud_bg_generation = self.client.generation
+            self._hud_bg_pending = None
+        elif state == self._hud_bg:
+            return
+        self._hud_bg = state
+        if not self._hud_bg_pending:
+            self._hud_bg_note = ""
+        elif self._confirm_hud_bg():
+            return
+        self.bridge.hudBackgroundChanged.emit()
+
+    def _finish_hud_bg(self, request, message: str) -> None:
+        if request is not self._hud_bg_pending:
+            return
+        self._hud_bg_pending = None
+        self._hud_bg_note = message
+        self.bridge.hudBackgroundChanged.emit()
+        self._log(message)
+
+    def _confirm_hud_bg(self) -> bool:
+        request = self._hud_bg_pending
+        if not request or not request["sent"]:
+            return False
+        target, op = request["value"], request["op"]
+        state = self._hud_bg
+        if op == "alpha":
+            if state["alpha"] != target:
+                return False
+            message = f"信息层不透明度已调至 {target}%"
+        elif state["sel"] != target:
+            return False
+        elif op == "upload":
+            previous = request["before"]["version"]
+            if previous is not None:
+                if state["version"] is None or state["version"] <= previous:
+                    return False
+                message = f"音箱已保存并启用背景 {target + 1}"
+            elif request["before"]["sel"] == target:
+                # Older APKs cannot acknowledge replacing the selected image.
+                message = "图片已发送，当前音箱版本无法确认替换，请在音箱上核对。"
+            else:
+                message = f"音箱已选用背景 {target + 1}"
+        else:
+            message = "音箱已恢复默认背景" if target == -1 else f"音箱已选用背景 {target + 1}"
+        self._finish_hud_bg(request, message)
+        return True
+
+    def _change_hud_bg(self, op: str, value: int, path: str = "") -> None:
+        generation = self.client.generation
+        if (not self.connected or self._closing or self._hud_bg_pending
+                or generation != self._hud_bg_generation or type(value) is not int):
+            return
+        state = self._hud_bg
+        if op == "select":
+            if (not -1 <= value < 3 or value == state["sel"]
+                    or (value >= 0 and not state["used"][value])):
+                return
+        elif op == "alpha":
+            if not 20 <= value <= 100 or value == state["alpha"]:
+                return
+        elif op != "upload" or not path or not 0 <= value < 3:
+            return
+        request = dict(before=state, op=op, value=value, sent=False)
+        self._hud_bg_pending = request
+        self._hud_bg_note = "正在处理图片…" if path else "正在应用…"
+        self.bridge.hudBackgroundChanged.emit()
+
+        def work():
+            if path:
+                try:
+                    jpeg = screen_mirror.encode_still(path)
+                except Exception:
+                    return "无法读取这张图片，请使用 JPG 或 PNG 图片重试。"
+                if not jpeg or len(jpeg) > protocol.MAX_PAYLOAD:
+                    return "无法生成合适大小的背景图，请换一张图片。"
+            if self._closing or not self.connected or generation != self.client.generation:
+                return "连接已改变，请重新操作。"
+            try:
+                if path:
+                    if self._hud_bg != state:
+                        return "音箱背景已变化，请重新选择图片。"
+                    sent = self.client.send_file(jpeg, value, generation=generation)
+                else:
+                    sent = self.client.send_hud_bg(op, value, generation=generation)
+            except Exception:
+                sent = False
+            return "" if sent else "发送失败，请检查音箱连接后重试。"
+
+        def done(error):
+            if self._hud_bg_pending is not request or self._closing:
+                return
+            if not self.connected or generation != self.client.generation:
+                error = "连接已改变，请重新操作。"
+            if error:
+                self._finish_hud_bg(request, error)
+                return
+            request["sent"] = True
+            if not self._confirm_hud_bg():
+                self._hud_bg_note = "正在等待音箱确认…"
+                self.bridge.hudBackgroundChanged.emit()
+                self.root.after(6000, lambda: self._finish_hud_bg(
+                    request, "尚未收到音箱确认，请在音箱上核对。"))
+
+        self._run_in_worker("lx04-hud-bg", work, done)
 
     def _upload_hud_bg(self) -> None:
-        if not self.connected:
-            self.bridge.showinfo("请先连接音箱，再上传监视页背景。")
+        if (not self.connected or self._hud_bg_pending
+                or self.client.generation != self._hud_bg_generation):
             return
+        generation = self.client.generation
         path = self.bridge.pick_image()
-        if not path:
+        if not path or not self.connected or self.client.generation != generation:
             return
-        try:
-            jpeg = screen_mirror.encode_still(path)
-        except Exception as exc:
-            self.bridge.showerror("无法处理这张图片：\n" + str(exc))
-            return
+        state = self._hud_bg
         slot = self._pick_hud_bg_slot()
-        if slot is None:
-            return
-        self.client.send_file(jpeg, slot)
-        self._log(f"已上传监视页背景到槽位 {slot + 1}（{len(jpeg) // 1024} KB）")
+        if slot is not None and self.client.generation == generation and state == self._hud_bg:
+            self._change_hud_bg("upload", slot, path)
 
     def _pick_hud_bg_slot(self) -> int | None:
         used = list(self._hud_bg.get("used") or [False, False, False])
@@ -1802,25 +2512,41 @@ class HostApp:
     def _on_hud_style_change(self, state: dict, reset: bool = False) -> None:
         if self._hud_from_apk:
             return
+        self._sync_disk_card(state)
         self.light_theme.set(bool(state.get("light")))
         if self._routes_ready:
             self._save_routes()
         self._push_light_theme()
         self._push_hud_style(reset=reset)
-        if self.connected and reset:
-            self._log("已将音箱屏幕样式恢复默认")
+
+    def apply_hud(self) -> None:
+        state = hud_preview.live_state(bool(self.light_theme.get()))
+        state["rev"] = max(state.get("rev", 0), self._hud_latest)
+        hud_preview.bump_rev(state)
+        hud_preview.save_state(state)
+        self._on_hud_style_change(state)
 
     def _push_hud_style(self, reset: bool = False) -> None:
         if not self.connected:
             return
-        if reset:
-            rev = int(hud_preview.live_state(bool(self.light_theme.get())).get("rev") or 0)
-            self.client.send_control("hud_style", reset=True, rev=rev)
-            return
-        payload = hud_preview.control_payload(hud_preview.live_state(bool(self.light_theme.get())))
+        state = hud_preview.live_state(bool(self.light_theme.get()))
+        payload = dict(reset=True, rev=int(state.get("rev") or 0)) if reset else hud_preview.control_payload(state)
+        self._hud_pending = ticket = (payload["rev"], self.client.generation)
+        self.bridge.hud_note("正在同步卡片…")
         self.client.send_control("hud_style", **payload)
 
+        def timeout():
+            if self._closing or self._hud_pending is not ticket:
+                return
+            self._hud_pending = None
+            if self.connected and self.client.generation == ticket[1]:
+                self.bridge.hud_note("音箱未确认，点击「应用到音箱」重试。")
+        self.root.after(3500, timeout)
+
     def _begin_hud_reconcile(self) -> None:
+        self._hud_pending = None
+        self._hud_latest = 0
+        self.bridge.hud_note("正在读取音箱布局…")
         self._hud_need_reconcile = True
         self.root.after(900, self._hud_reconcile_timeout)
 
@@ -1832,13 +2558,19 @@ class HostApp:
         self._push_hud_style()
 
     def _on_hud_status(self, data: dict) -> None:
+        payload = data.get("hudStyle")
+        if isinstance(payload, dict):
+            self._hud_latest = int(payload.get("rev") or 0)
+            if self._hud_pending and self._hud_pending == (self._hud_latest, self.client.generation):
+                self._hud_pending = None
+                self.bridge.hud_note("音箱已确认卡片布局")
         if self._hud_need_reconcile:
             if "hudStyle" in data or "lightTheme" in data:
                 self._reconcile_hud(data)
             return
-        if "lightTheme" in data:
+        if "lightTheme" in data and self._hud_toggle_ack("light", data["lightTheme"]):
             self._sync_light_theme_from_apk(bool(data["lightTheme"]))
-        if "uiHidden" in data:
+        if "uiHidden" in data and self._hud_toggle_ack("hidden", data["uiHidden"]):
             self._sync_ui_hidden_from_apk(bool(data["uiHidden"]))
         payload = data.get("hudStyle")
         if not isinstance(payload, dict):
@@ -1847,6 +2579,14 @@ class HostApp:
         host_rev = int(hud_preview.live_state(bool(self.light_theme.get())).get("rev") or 0)
         if apk_rev > host_rev:
             self._apply_hud_from_apk(data)
+
+    def _hud_toggle_ack(self, field, value):
+        attr = "_hud_wait_" + field
+        pending = getattr(self, attr, None)
+        if pending and bool(value) != pending[0] and time.monotonic() < pending[1]:
+            return False
+        setattr(self, attr, None)
+        return True
 
     def _sync_light_theme_from_apk(self, light: bool) -> None:
         if bool(self.light_theme.get()) == bool(light):
@@ -1880,13 +2620,21 @@ class HostApp:
         self._push_hud_style()
 
     def _apply_hud_from_apk(self, data: dict) -> None:
+        self._hud_pending = None
+        self.bridge.hud_note("已同步音箱上的卡片布局")
         payload = data.get("hudStyle") or {}
         light = bool(data["lightTheme"]) if "lightTheme" in data else bool(self.light_theme.get())
         state = hud_preview.state_from_payload(payload, light)
+        current = hud_preview.live_state(light)
+        for new, old in zip(state["cards"], current["cards"]):
+            if (new["metric"] == old["metric"] == "disks"
+                    and "single_disk_metric" in old):
+                new["single_disk_metric"] = old["single_disk_metric"]
         state["light"] = light
         self._hud_from_apk = True
         try:
             hud_preview.replace_state(state)
+            self._sync_disk_card(state)
             self.light_theme.set(light)
             if self._routes_ready:
                 self._save_routes()
@@ -2059,6 +2807,16 @@ class HostApp:
                 err = str(exc)
         data = self._gather_audio_devices(tidy=True)
         data["devices"] = devices
+        data["startup_usb"] = ""
+        if (self._startup_pending and self.transport.get() == "usb"
+                and len(devices) == 1 and ":" not in devices[0]
+                and not devices[0].startswith("emulator-")):
+            try:
+                check = adb_usb._run(self.adb, ["-s", devices[0], "shell", "pm", "path", adb_usb.PKG])
+                if check.returncode == 0 and check.stdout.strip().startswith("package:"):
+                    data["startup_usb"] = devices[0]
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._log("未能确认音箱应用: " + str(exc))
         data["err"] = err
         data["disks"] = self._gather_disks()
         data["monitors"] = self._gather_monitors()
@@ -2072,7 +2830,8 @@ class HostApp:
             labels = (["未找到 adb"] if not self.adb
                       else (self.devices or ["没有 USB 设备（检查数据线 / USB 调试）"]))
             self.device_drop.set_labels(labels)
-            self.device_var.set(labels[0])
+            selected = self.device_var.get()
+            self.device_var.set(selected if selected in self.devices else labels[0])
             if self.adb:
                 self._log("USB 设备: " + (", ".join(self.devices) if self.devices else "无"))
                 if data.get("err"):
@@ -2083,6 +2842,24 @@ class HostApp:
             self._apply_monitors(data.get("monitors"))
         finally:
             self._refreshing = False
+        if self._startup_pending:
+            self._startup_pending = False
+            self._startup_connect(data.get("startup_usb"))
+
+    def _startup_connect(self, usb_serial):
+        if self._closing or self._connecting or self.connected or self._connect_cancelled:
+            return
+        mode = self.transport.get()
+        if mode == "usb":
+            ready = usb_serial and self.devices == [usb_serial] and self.device_var.get() == usb_serial
+        else:
+            ready = bool(self.wifi_ip.get().strip()) and (
+                (mode == "wifiadb" and self.adb) or (mode == "wifi" and self.wifi_token.get().strip()))
+        if ready:
+            self._log("启动后自动连接音箱")
+            self.connect(startup=(mode == "wifi"))
+        else:
+            self._log("未找到唯一可用音箱或缺少连接配置，请从托盘打开窗口手动连接。")
 
     @property
     def wifi_adb(self) -> bool:
@@ -2102,7 +2879,7 @@ class HostApp:
         serial = self._serial or ""
         return (self.adb, serial) if serial else None
 
-    def connect(self) -> None:
+    def connect(self, *, startup=False) -> None:
         """连接音箱。
 
         adb 准备 + 三通道握手全部放到工作线程：本机实测这一步在
@@ -2110,27 +2887,31 @@ class HostApp:
         `usb_forward` 8.1s + `_connect_tcp` 18.2s ≈ 50 秒，放在 GUI 线程上
         就是"点一下连接，窗口假死一分钟"。
         """
-        if self._connecting or self._closing:
+        if self._connecting or self._closing or self.connected or self._reviving or self._disconnecting:
             return
+        self._startup_pending = False
         self._connecting = True
         self._connect_cancelled = False
+        self._connect_abort.clear()
         self.headline.configure(text="正在连接…")
-        self.detail.configure(text="正在准备 adb / TCP 通道，界面可以继续操作")
-        threading.Thread(target=self._connect_worker, daemon=True, name="lx04-connect").start()
+        self.detail.configure(text="正在连接音箱，界面可以继续操作")
+        threading.Thread(target=self._connect_worker, args=(startup,), daemon=True, name="lx04-connect").start()
 
-    def _connect_worker(self) -> None:
+    def _connect_worker(self, startup=False) -> None:
         mode = self.transport.get()
         try:
             if mode == "wifiadb":
                 serial, detail = self._open_wifi_adb()
             elif mode == "wifi":
-                serial, detail = self._open_wifi_lan()
+                serial, detail = self._open_wifi_lan(startup)
             else:
                 serial, detail = self._open_usb()
         except Exception as exc:
             self._ui(lambda e=exc: self._connect_failed(e))
             return
-        self._ui(lambda: self._connect_done(serial, detail))
+        generation = self.client.generation
+        self._ui(lambda: self._connect_done(serial, detail)
+                 if self.client.generation == generation else None)
 
     def _open_usb(self) -> tuple[str, str]:
         """USB：adb 准备 + 端口转发 + 三通道握手（工作线程内执行）。"""
@@ -2177,15 +2958,34 @@ class HostApp:
         self._connect_tcp(serial)
         return serial, f"{serial} · 无线 ADB（不占用数据线）"
 
-    def _open_wifi_lan(self) -> tuple[str, str]:
+    def _open_wifi_lan(self, startup=False) -> tuple[str, str]:
         """直连局域网：不走 adb，三通道直连 + 配对鉴权（工作线程内执行）。"""
         ip = str(self.wifi_ip.get() or "").strip()
         if not ip:
             raise RuntimeError("请先扫描，或填写音箱的局域网 IP。")
-        ok, detail = self._wifi_open(ip)
-        if not ok:
-            raise RuntimeError(detail)
-        return "", detail
+        # Network availability may lag behind Windows logon. Only an initial
+        # connection error is retryable, never a rejected pairing attempt.
+        saved = str(self.wifi_token.get() or "").strip() if startup else ""
+        delays = (0, 3, 8, 15, 30) if saved else (0,)
+        for i, delay in enumerate(delays):
+            if delay:
+                self._log(f"启动时尚未连上音箱，{delay} 秒后重试（{i}/{len(delays)-1}）")
+                if self._connect_abort.wait(delay):
+                    raise RuntimeError("连接已取消")
+            if self._closing or self._connect_cancelled:
+                raise RuntimeError("连接已取消")
+            if saved and (self.transport.get() != "wifi" or self.wifi_ip.get().strip() != ip or
+                          self.wifi_token.get().strip() != saved):
+                raise RuntimeError("连接设置已更改，已停止启动重试")
+            try:
+                ok, detail = self._wifi_open(ip, startup_token=saved)
+            except ConnectionError:
+                if i + 1 == len(delays):
+                    raise
+                continue
+            if not ok:
+                raise RuntimeError(detail)
+            return "", detail
 
     def _connect_done(self, serial: str, detail: str) -> None:
         """握手成功后在 GUI 线程收尾（音频通路初始化 + 界面文案）。"""
@@ -2195,6 +2995,12 @@ class HostApp:
         self._connecting = False
         self._serial = serial
         self._session = True
+        # The control socket may have died while the optional channels were
+        # opening. Its disconnect event can precede this UI callback.
+        if not self.client.alive or self.client.sock is None:
+            self.headline.configure(text="连接中断，正在重连…")
+            self._begin_revive()
+            return
         self.connected = True
         try:
             self._start_session()
@@ -2207,11 +3013,14 @@ class HostApp:
 
     def _start_session(self) -> None:
         """两条传输方式共用的连接后初始化。"""
+        self._push_audio_controls()
         self._xiaoai_held = False
         self._yield_gate.reset(False)
         if self.mic_enabled.get():
             self._apply_mic_route()
         else:
+            self._apk_mic = False
+            self.client.send_control("stop_mic")
             self._log("麦克风通路已关闭。")
         self._on_gain()
         self.client.send_control("gain", gain=round(self.sink.gain, 3))
@@ -2258,7 +3067,8 @@ class HostApp:
                 adb_usb.release_speaker_mic(self.adb, serial)
             except Exception:
                 pass
-        self.bridge.showerror(str(exc))
+        if self.root.window.isVisible():
+            self.bridge.showerror(str(exc))
         self._log("连接失败: " + str(exc))
         self.headline.configure(text="连接失败")
         self.detail.configure(text="无法连接到 LX04。")
@@ -2268,8 +3078,9 @@ class HostApp:
         def finished() -> None:
             self._connecting = False
             if not self._closing:
-                self.headline.configure(text="已断开")
-                self.detail.configure(text="可以重新点连接。")
+                if not self._disconnecting:
+                    self.headline.configure(text="已断开")
+                    self.detail.configure(text="可以重新点连接。")
                 self.bridge.connectedChanged.emit()
 
         def cleanup() -> None:
@@ -2280,10 +3091,10 @@ class HostApp:
 
         threading.Thread(target=cleanup, daemon=True, name="lx04-cancel-connect").start()
 
-    def _wifi_open(self, ip: str) -> tuple[bool, str]:
+    def _wifi_open(self, ip: str, *, startup_token="") -> tuple[bool, str]:
         """连上三条 TCP 通道并完成局域网鉴权，返回 (是否成功, 说明)。"""
-        token = str(self.wifi_token.get() or "").strip()
-        code = str(self.wifi_code.get() or "").strip()
+        token = startup_token or str(self.wifi_token.get() or "").strip()
+        code = "" if startup_token else str(self.wifi_code.get() or "").strip()
         if not token and not code:
             return False, "还没有配对：请在音箱上开启 WiFi 配对模式，再填 IP 与配对码。"
         attempts: list[tuple[str, str]] = []
@@ -2296,6 +3107,8 @@ class HostApp:
             try:
                 self.client.connect(ip, protocol.PORT)
             except Exception as exc:
+                if startup_token and isinstance(exc, OSError):
+                    raise ConnectionError(f"连不上 {ip}:{protocol.PORT}（{exc}）") from exc
                 return False, f"连不上 {ip}:{protocol.PORT}（{exc}）"
             try:
                 self._wifi_auth(kind, secret)
@@ -2370,7 +3183,13 @@ class HostApp:
         raise last_err if last_err else RuntimeError("无法连上音箱后台服务")
 
     def disconnect(self) -> None:
+        if self._disconnecting:
+            return
+        # _shutdown_work owns shared sockets and display resources. Do not
+        # admit a new session until the worker has finished releasing them.
+        self._disconnecting = True
         self._connect_cancelled = True
+        self._connect_abort.set()
         self._stop_xiaoai_watch()
         self._session = False
         self.connected = False
@@ -2380,11 +3199,25 @@ class HostApp:
         self._toast_logged = False
         self._stats_logged = False
         if not self._closing:
-            self.headline.configure(text="已断开")
-            self.detail.configure(text="可以重新点连接。")
+            self.headline.configure(text="正在断开…")
             self._draw_meter("mic", 0)
             self._draw_meter("spk", 0)
-        threading.Thread(target=self._shutdown_work, daemon=True, name="lx04-disc").start()
+
+        def finished():
+            self._disconnecting = False
+            if not self._closing:
+                if not self._connecting:
+                    self.headline.configure(text="已断开")
+                    self.detail.configure(text="可以重新点连接。")
+                self.bridge.connectedChanged.emit()
+
+        def cleanup():
+            try:
+                self._shutdown_work()
+            finally:
+                self._ui(finished)
+
+        threading.Thread(target=cleanup, daemon=True, name="lx04-disc").start()
 
     def _shutdown_work(self) -> None:
         # 每一步各自兜底：以前用一个大 try 包住，hw.stop() 一抛异常就会跳过
@@ -2402,6 +3235,7 @@ class HostApp:
             step(self.sink.stop)
             step(self._restore_render, log=not self._closing)
             step(self.mirror.stop)
+            step(self._pause_desktop)
             step(self.toast.stop)
             target = self._adb_target()
             if target:
@@ -2421,6 +3255,9 @@ class HostApp:
             self._hide_to_tray()
             return
         self._closing = True
+        self._touch.close()
+        self._connect_abort.set()
+        self._pause_desktop()
         self._connect_cancelled = True
         self._stop_xiaoai_watch()
         self._session = False
@@ -2586,8 +3423,8 @@ class HostApp:
         except Exception:
             self._host_hwnd = 0
         if not self._tray_add():
-            self._log("无法创建托盘图标，将正常退出")
-            self._on_close(force=True)
+            self._log("无法创建托盘图标，保留主窗口")
+            _show_host_window(self.root.window)
             return
         try:
             self.root.withdraw()
@@ -2657,17 +3494,24 @@ class HostApp:
             self._on_close(force=True)
 
     def _begin_revive(self) -> None:
-        if self._reviving or not self._session:
+        if (self._reviving or not self._session or self.connected or self._closing
+                or self._connecting or self._connect_cancelled or self._disconnecting):
             return
         self._reviving = True
+        self.bridge.connectedChanged.emit()
         threading.Thread(target=self._revive_worker, daemon=True).start()
+
+    def _revive_cancelled(self):
+        self._reviving = False
+        if not self._closing:
+            self.bridge.connectedChanged.emit()
 
     def _revive_worker(self) -> None:
         last_err = "unknown"
         try:
             for attempt in range(8):
                 if not self._session:
-                    self._reviving = False
+                    self._ui(self._revive_cancelled)
                     return
                 try:
                     if self.transport.get() == "wifi":
@@ -2706,7 +3550,7 @@ class HostApp:
                         adb_usb.usb_forward(self.adb, serial)
                         time.sleep(0.4)
                         if not self._session:
-                            self._reviving = False
+                            self._ui(self._revive_cancelled)
                             return
                         self.client.connect("127.0.0.1", protocol.PORT)
                         try:
@@ -2719,22 +3563,34 @@ class HostApp:
                             time.sleep(0.12 * (toast_try + 1))
                     if not self._session:
                         self.client.close()
-                        self._reviving = False
+                        self._ui(self._revive_cancelled)
                         return
-                    self.root.after(0, self._on_revived)
+                    if not self.client.alive or self.client.sock is None:
+                        # Count an interrupted handshake against the existing
+                        # retry budget, not as a successful new session.
+                        raise ConnectionError("恢复连接时主通道已断开")
+                    generation = self.client.generation
+                    self.root.after(0, lambda: self._on_revived()
+                                    if self.client.generation == generation else None)
                     return
                 except Exception as exc:
                     last_err = str(exc)
                     n = attempt + 1
                     self.root.after(0, lambda e=last_err, n=n: self._log(f"拉起失败 ({n}/8): {e}"))
-                    time.sleep(min(6.0, 0.45 * (2 ** attempt)))
+                    if self._connect_abort.wait(min(6.0, 0.45 * (2 ** attempt))):
+                        self._ui(self._revive_cancelled)
+                        return
             self.root.after(0, lambda: self._revive_gave_up(last_err))
         except Exception as exc:
             self.root.after(0, lambda e=str(exc): self._revive_gave_up(e))
 
     def _on_revived(self) -> None:
-        self._reviving = False
         if not self._session:
+            self._revive_cancelled()
+            return
+        self._reviving = False
+        if not self.client.alive or self.client.sock is None:
+            self._begin_revive()
             return
         self.connected = True
         self.headline.configure(
@@ -2743,8 +3599,12 @@ class HostApp:
         self.detail.configure(text="后台服务已恢复，音箱窗口无需打开。")
         self._log("已重新拉起音箱后台服务（未打开窗口）")
         try:
+            self._push_audio_controls()
             if self.mic_enabled.get():
                 self._apply_mic_route()
+            else:
+                self._apk_mic = False
+                self.client.send_control("stop_mic")
             self._on_gain()
             self.client.send_control("gain", gain=round(self.sink.gain, 3))
             self.client.send_control("link", via=self.transport.get())
@@ -2762,6 +3622,9 @@ class HostApp:
         self._sync_toast_mirror()
 
     def _revive_gave_up(self, err: str) -> None:
+        if self._closing or not self._session or self.connected:
+            self._revive_cancelled()
+            return
         self._reviving = False
         self._stop_xiaoai_watch()
         # 注意：不要清 _session。以前清掉之后永远不再自动重连，用户必须手动点连接；
@@ -2772,6 +3635,7 @@ class HostApp:
         self.sink.stop()
         self._restore_render()
         self.mirror.stop()
+        self._pause_desktop()
         self._mirror_logged = False
         self.toast.stop()
         self._toast_logged = False
@@ -2784,8 +3648,10 @@ class HostApp:
         self._log("无法拉起后台服务: " + err)
         if self._session and not self._closing:
             self.headline.configure(text="与音箱断开，等待恢复")
-            self.detail.configure(text="30 秒后自动重试；也可点「连接」立即重试。")
-            self.root.after(30_000, self._begin_revive)
+            self.detail.configure(text="30 秒后自动重试，也可立即重试或停止重连。")
+            generation = self.client.generation
+            self.root.after(30_000, lambda: self._begin_revive()
+                            if self.client.generation == generation else None)
             self._log("30 秒后自动重试拉起")
         else:
             self.headline.configure(text="已断开")
@@ -2793,21 +3659,8 @@ class HostApp:
         self._draw_meter("mic", 0)
         self._draw_meter("spk", 0)
 
-    def _disk_card_in_style(self) -> bool:
-        """样式里有没有卡片选了大字"多盘"（含在音箱上长按改的）。"""
-        try:
-            state = hud_preview.live_state(bool(self.light_theme.get()))
-        except Exception:
-            return False
-        cards = state.get("cards") if isinstance(state, dict) else None
-        if not isinstance(cards, list):
-            return False
-        for card in cards:
-            if isinstance(card, dict) and str(card.get("metric") or "") == "disks":
-                return True
-        return False
-
-    def _apply_mute_headline(self, mic_muted: bool, spk_muted: bool) -> None:
+    def _apply_mute_headline(self, mic_muted: bool, spk_muted: bool, recording: bool) -> None:
+        mic_muted = mic_muted and recording
         if mic_muted and spk_muted:
             self.headline.configure(text="音箱麦克风和扬声器已静音")
         elif mic_muted:
@@ -2819,16 +3672,25 @@ class HostApp:
                 self.headline.configure(text="空闲中，可呼出小爱")
             elif self.hw.running():
                 self.headline.configure(text="正在把 LX04 硬件麦送给语音软件")
-            else:
+            elif recording:
                 self.headline.configure(text="正在把 LX04 麦克风送给语音软件")
+            else:
+                self.headline.configure(text=self._link_label())
 
     def _on_bridge_event(self, kind: str, data) -> None:
+        if kind == "desktop_touch":
+            self._touch.receive(*data)
+            return
+        if kind == "disconnected":
+            self._touch.reset()
         if kind == "video_ack":
-            self.mirror.note_ack()
+            self.mirror.note_ack(data)
             return
         if kind == "event":
             data = data if isinstance(data, dict) else {}
             cmd = str(data.get("cmd") or "")
+            if cmd == "desktop_touch":
+                return  # A toast channel cannot submit desktop input.
             if cmd == "wifi_auth":
                 # 局域网鉴权结果：唤醒正在等待的 _wifi_auth()。
                 self._wifi_auth_result = data
@@ -2852,7 +3714,9 @@ class HostApp:
                 self.mirror.resume()
             self.toast.handle_event(data)
             return
-        self.root.after(0, lambda: self._handle_event(kind, data))
+        generation = self.client.generation
+        self.root.after(0, lambda: self._handle_event(kind, data)
+                        if self.client.generation == generation and not self._closing else None)
 
     def _handle_event(self, kind: str, data) -> None:
         if kind == "hello":
@@ -2876,7 +3740,7 @@ class HostApp:
             if self._xiaoai_idle:
                 title += "  ·  可呼出小爱"
             self.headline.configure(text=title)
-            self.detail.configure(text=f"Android {data.get('android', '?')} · USB 麦克风 + 状态屏")
+            self.detail.configure(text=f"Android {data.get('android', '?')} · {self._link_label()}")
             self._log(f"HELLO {data}")
             if apk_label:
                 self._log("音箱 APK: " + apk_label)
@@ -2884,7 +3748,7 @@ class HostApp:
                 self._log("音频来自音箱硬件麦 48 kHz，不走 APK AudioRecord")
             elif self._xiaoai_idle:
                 self._log("空闲交还小爱麦，未占用音箱收音")
-            else:
+            elif self._apk_mic and self.mic_enabled.get():
                 if source:
                     self._log("音箱采集源: " + str(source))
                 self._log(f"按单声道 {rate} Hz 接收音箱 PCM")
@@ -2897,7 +3761,7 @@ class HostApp:
             self._on_hud_status(data)
             self._on_hud_bg_status(data)
             if "screenMirror" in data:
-                self._apply_mirror_request(bool(data.get("screenMirror")))
+                self._desktop_status(data)
             if "volume" in data:
                 try:
                     self._apply_speaker_volume(float(data.get("volume") or 0))
@@ -2912,25 +3776,14 @@ class HostApp:
             if self.loopback.error:
                 self._log("扬声器环回: " + self.loopback.error)
                 self.loopback.error = ""
-            if self.hw.running() or not self._apk_mic:
-                if self.hw.running():
-                    self.hw.muted = mic_muted
-                muted = "麦静音" if mic_muted else "拾音中"
-                if spk_muted:
-                    muted += " · 喇叭静音"
-                usb = "USB" if data.get("usbConnected") else "USB断开"
-                extra = "硬件麦 48kHz"
-                self.detail.configure(
-                    text=f"{usb} · {muted} · {extra} · 电平 {self.sink.peak:.2f} · 扬声器 {float(data.get('playLevel') or self.play_peak):.2f}"
-                )
-                self._apply_mute_headline(mic_muted, spk_muted)
-                if self.sink.callback_error:
-                    self._log("音频回调: " + self.sink.callback_error)
-                    self.sink.callback_error = ""
-                return
+            hardware = self.hw.running()
+            if hardware:
+                self.hw.muted = mic_muted
+            app_mic = (self._apk_mic and not hardware and self.mic_enabled.get()
+                       and not self._xiaoai_idle and bool(data.get("recording", True)))
             rate = int(data.get("sampleRate") or 0)
             if (
-                rate
+                app_mic and rate
                 and self.sink.running()
                 and abs(rate - self.sink.sample_rate) >= 50
             ):
@@ -2940,15 +3793,26 @@ class HostApp:
                     self._log(f"音箱采样率变为 {rate} Hz，已重开注入")
                 except Exception as exc:
                     self._log("按新采样率打开注入失败: " + str(exc))
-            self.sink.peak = min(1.0, float(data.get("level") or 0) * self.sink.gain)
-            muted = "麦静音" if mic_muted else "拾音中"
+            if not hardware:
+                self.sink.peak = min(1.0, float(data.get("level") or 0) * self.sink.gain) if app_mic else 0.
+            details = [self._link_label()]
+            if hardware or app_mic:
+                details.append("硬件麦 48 kHz" if hardware else "音箱应用麦克风")
+                details.append("麦静音" if mic_muted else f"拾音中 · 电平 {self.sink.peak:.2f}")
+                if app_mic:
+                    details.append(f"丢帧 {data.get('dropped', 0)}")
+            elif not self.mic_enabled.get():
+                details.append("麦克风传输已关闭")
+            elif self._xiaoai_idle:
+                details.append("麦克风已交还小爱")
+            else:
+                details.append("麦克风未开始采集")
             if spk_muted:
-                muted += " · 喇叭静音"
-            usb = "USB" if data.get("usbConnected") else "USB断开"
-            self.detail.configure(
-                text=f"{usb} · {muted} · 电平 {float(data.get('level') or 0):.2f} · 扬声器 {float(data.get('playLevel') or self.play_peak):.2f} · 丢帧 {data.get('dropped', 0)}"
-            )
-            self._apply_mute_headline(mic_muted, spk_muted)
+                details.append("扬声器静音")
+            elif self.spk_enabled.get():
+                details.append(f"扬声器电平 {float(data.get('playLevel', self.play_peak) or 0):.2f}")
+            self.detail.configure(text=" · ".join(details))
+            self._apply_mute_headline(mic_muted, spk_muted, hardware or app_mic)
             if self.sink.callback_error:
                 self._log("音频回调: " + self.sink.callback_error)
                 self.sink.callback_error = ""
@@ -2957,6 +3821,7 @@ class HostApp:
         elif kind == "disconnected":
             self.connected = False
             self.mirror.stop()
+            self._pause_desktop()
             self._mirror_logged = False
             self.toast.stop()
             self._toast_logged = False
@@ -2966,9 +3831,9 @@ class HostApp:
                 return
             if self._reviving:
                 return
-            self.headline.configure(text="音箱后台被杀，正在拉起…")
-            self.detail.configure(text="不用打开音箱窗口，电脑会自动重启服务。")
-            self._log("与音箱 TCP 断开，尝试无窗口拉起后台服务")
+            self.headline.configure(text="与音箱断开，正在重连…")
+            self.detail.configure(text="正在自动恢复连接，请稍候。")
+            self._log("与音箱 TCP 断开，正在重连")
             self._begin_revive()
 
     def _tick(self) -> None:
@@ -3003,14 +3868,18 @@ class HostApp:
                 self._vol_ticks = 0
                 self._push_pc_volume()
             self._stats_ticks += 1
-            if self._stats_ticks >= 12:
+            self._expire_stats()
+            if self._stats_ticks >= (12 if visible else 5):
                 self._stats_ticks = 0
                 self._spawn_stats()
+            self._poll_desktop()
             if self.mirror.error:
                 self._log("屏幕镜像: " + self.mirror.error)
                 self.mirror.error = ""
             if self.mirror.running() and self.mirror.frames and not self._mirror_logged:
                 self._mirror_logged = True
+                if self._viewing_desktop:
+                    self._desktop_attempt = 0
                 self._log("屏幕镜像已出画面: " + (self.mirror.title or self.monitor_var.get()))
             if self.toast.error:
                 self._log("系统弹窗: " + self.toast.error)
@@ -3088,6 +3957,47 @@ def _set_autostart(on: bool) -> None:
         key.Close()
 
 
+def _login_settings(mode=None, delay=0):
+    if mode not in (None, "off", "regular", "task"):
+        raise ValueError("未知启动方式")
+    task = startup_task.LogonTask()
+    planned, seconds, outdated = task.status()
+    regular = _autostart_enabled()
+    if mode == "task":
+        # Verify registration before removing the old Run value.
+        task.enable(delay)
+        if regular:
+            _set_autostart(False)
+    elif mode == "regular":
+        _set_autostart(True)
+        if planned:
+            try:
+                task.disable()
+            except Exception:
+                if not regular:
+                    _set_autostart(False)
+                raise
+    elif mode == "off":
+        if planned:
+            task.disable()
+        if regular:
+            _set_autostart(False)
+    if mode is not None:
+        planned, seconds, outdated = task.status()
+        regular = _autostart_enabled()
+        if planned != (mode == "task") or regular != (mode == "regular"):
+            raise RuntimeError("启动设置未生效，请刷新后重试")
+    repair = planned and (outdated or regular)
+    if repair:
+        message = "启动路径已变更或有重复启动项，请应用设置修复。"
+    elif planned:
+        message = f"登录后延迟 {seconds} 秒启动" if seconds else "登录后立即启动"
+    else:
+        message = "通过 Windows 常规启动项启动" if regular else "已关闭自动启动"
+    return dict(mode="task" if planned else "regular" if regular else "off",
+                delay=min(seconds, startup_task.MAX_SECONDS), repair=repair, message=message)
+
+
 def _close_goes_to_tray(closing: bool, force: bool, enabled: bool) -> bool:
     return (not force) and (not closing) and enabled
 
@@ -3108,8 +4018,17 @@ def _pick_label(labels: list[str], saved: str, fallback: str | None) -> str:
 
 
 def main() -> None:
-    if not _claim_single_instance():
-        _activate_running_host()
+    if "--test-nvenc" in sys.argv[1:]:
+        from avc_stream import Encoder, av
+        codec = Encoder("高清")
+        raw = av.VideoFrame(800,480,"bgra")
+        raw.planes[0].update(bytes(800*480*4))
+        packet = codec.encode(raw)
+        raise SystemExit(0 if len(packet) > 20 else 2)
+    scheduled = startup_task.ARG in sys.argv[1:]
+    if not _claim_single_instance(activate=not scheduled):
+        if not scheduled:
+            _activate_running_host()
         return
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtWidgets import QApplication

@@ -12,11 +12,13 @@ final class HudStyle {
     static final String[] DEFAULT_TITLES = {"CPU", "GPU", "内存", "磁盘"};
     static final String[] PICK_METRICS = {
             "cpu", "cpuT", "gpu", "gpuT", "gpuW", "gpuFan", "vram",
-            "ram", "ramGB", "disk", "diskGB", "diskIo", "disks", "netD", "netU", "cores", "gpuN"
+            "ram", "ramGB", "disk", "diskGB", "diskIo", "disks", "netD", "netU", "cores", "gpuN",
+            "cpuN", "vramGB", "diskRead", "diskWrite", "plugW", "plugToday", "up", "diskN", "name", "source"
     };
     static final String[] CHART_METRICS = {
             "cpu", "cpuT", "gpu", "gpuT", "gpuW", "gpuFan", "vram",
-            "ram", "ramGB", "disk", "diskGB", "diskIo", "netD", "netU"
+            "ram", "ramGB", "disk", "diskGB", "diskIo", "netD", "netU",
+            "vramGB", "diskRead", "diskWrite", "plugW", "plugToday"
     };
     static final String CHART_FOLLOW = "main";
     static final int MAX_SUBS = 4;
@@ -122,7 +124,8 @@ final class HudStyle {
             for (int i = 0; i < 4; i++) {
                 JSONObject card = new JSONObject();
                 card.put("key", KEYS[i]);
-                card.put("title", title(i, DEFAULT_TITLES[i]));
+                // Derive the persisted caption from the chosen metric, not the original slot.
+                card.put("title", title(i, fallbackTitle(metric(i), "")));
                 card.put("metric", metric(i));
                 putSubJson(card, i);
                 if (titleColors[i] != 0) {
@@ -188,7 +191,7 @@ final class HudStyle {
             return "cpu";
         }
         String custom = metrics[index];
-        if (isKnown(custom)) {
+        if (isPickable(custom)) {
             return custom;
         }
         return DEFAULT_METRICS[index];
@@ -347,7 +350,7 @@ final class HudStyle {
             return custom;
         }
         String main = metric(index);
-        return isChartable(main) ? main : "cpu";
+        return isChartable(main) ? main : "";
     }
 
     synchronized void setMetric(int index, String metric) {
@@ -520,22 +523,14 @@ final class HudStyle {
     }
 
     static boolean isKnown(String metric) {
-        return "cpu".equals(metric) || "cpuT".equals(metric)
-                || "gpu".equals(metric) || "gpuT".equals(metric)
-                || "gpuW".equals(metric) || "gpuFan".equals(metric) || "vram".equals(metric)
-                || "ram".equals(metric) || "ramGB".equals(metric)
-                || "disk".equals(metric) || "diskGB".equals(metric) || "diskIo".equals(metric)
-                || "disks".equals(metric)
-                || "netD".equals(metric) || "netU".equals(metric)
-                || "cores".equals(metric) || "gpuN".equals(metric) || "none".equals(metric);
+        if ("none".equals(metric)) return true;
+        for (String key : PICK_METRICS) if (key.equals(metric)) return true;
+        return false;
     }
 
     static boolean isChartable(String metric) {
-        if (metric == null || metric.isEmpty() || "none".equals(metric)
-                || "cores".equals(metric) || "gpuN".equals(metric) || isMultiDisk(metric)) {
-            return false;
-        }
-        return isKnown(metric);
+        for (String key : CHART_METRICS) if (key.equals(metric)) return true;
+        return false;
     }
 
     /** 大字指标选"多盘"时，这张卡片竖排显示多个盘的占用率（不出折线）。 */
@@ -601,6 +596,16 @@ final class HudStyle {
         if ("gpuN".equals(metric)) {
             return "显卡型号";
         }
+        if ("cpuN".equals(metric)) return "CPU 型号";
+        if ("vramGB".equals(metric)) return "显存容量";
+        if ("diskRead".equals(metric)) return "磁盘读取";
+        if ("diskWrite".equals(metric)) return "磁盘写入";
+        if ("plugW".equals(metric)) return "插座功率";
+        if ("plugToday".equals(metric)) return "今日用电";
+        if ("up".equals(metric)) return "运行时长";
+        if ("diskN".equals(metric)) return "磁盘盘符";
+        if ("name".equals(metric)) return "电脑名称";
+        if ("source".equals(metric)) return "监测来源";
         return metric;
     }
 
@@ -611,10 +616,15 @@ final class HudStyle {
         if (("disk".equals(metric) || "diskGB".equals(metric)) && ("D:".equals(title) || "磁盘".equals(title))) {
             return true;
         }
+        // Older versions saved the CPU fallback when editing a multi-drive slot.
+        if (isMultiDisk(metric) && "CPU".equals(title)) return true;
         return fallbackTitle(metric, "").equals(title);
     }
 
     static String fallbackTitle(String metric, String diskName) {
+        if (isMultiDisk(metric)) {
+            return "磁盘";
+        }
         if ("disk".equals(metric) || "diskGB".equals(metric)) {
             if (diskName != null && !diskName.isEmpty()) {
                 return diskName;
@@ -654,7 +664,7 @@ final class HudStyle {
         if ("gpuN".equals(metric)) {
             return "显卡";
         }
-        return "CPU";
+        return isPickable(metric) ? metricLabel(metric) : "CPU";
     }
 
     static String hex(int color) {

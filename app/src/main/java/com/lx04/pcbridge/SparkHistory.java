@@ -2,10 +2,7 @@ package com.lx04.pcbridge;
 
 final class SparkHistory {
     static final int LEN = 48;
-    static final String[] KEYS = {
-            "cpu", "cpuT", "gpu", "gpuT", "gpuW", "gpuFan", "vram",
-            "ram", "ramGB", "disk", "diskGB", "diskIo", "netD", "netU"
-    };
+    static final String[] KEYS = HudStyle.CHART_METRICS;
 
     private final float[][] rings = new float[KEYS.length][LEN];
     private int head;
@@ -83,6 +80,14 @@ final class SparkHistory {
         }
         if ("vram".equals(metric)) {
             return s.pcVram;
+        }
+        if ("vramGB".equals(metric)) return s.pcVramUsed / 1024f;
+        if ("diskRead".equals(metric)) return s.pcDiskRead;
+        if ("diskWrite".equals(metric)) return s.pcDiskWrite;
+        if ("plugW".equals(metric) || "plugToday".equals(metric)) {
+            BridgeState.PlugReading plug = s.plug;
+            if (plug == null) return Float.NaN;
+            return "plugW".equals(metric) ? plug.powerAt(s.pcStatsAt) : plug.energy;
         }
         if ("ram".equals(metric)) {
             return s.pcRam;

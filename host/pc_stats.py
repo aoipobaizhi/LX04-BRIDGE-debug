@@ -8,7 +8,12 @@ and only improves CPU package temperature.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
+import re
+import weakref
+import winreg
+import argus_stats
 import threading
 import time
 from ctypes import wintypes
@@ -75,6 +80,8 @@ kernel32.CloseHandle.restype = wintypes.BOOL
 
 pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
 pdh.PdhOpenQueryW.restype = wintypes.DWORD
+pdh.PdhCloseQuery.argtypes = [ctypes.c_void_p]
+pdh.PdhCloseQuery.restype = wintypes.DWORD
 pdh.PdhAddEnglishCounterW.argtypes = [
     ctypes.c_void_p,
     wintypes.LPCWSTR,
@@ -92,13 +99,6 @@ pdh.PdhGetFormattedCounterArrayW.argtypes = [
     ctypes.c_void_p,
 ]
 pdh.PdhGetFormattedCounterArrayW.restype = wintypes.DWORD
-pdh.PdhGetFormattedCounterValue.argtypes = [
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    ctypes.c_void_p,
-]
-pdh.PdhGetFormattedCounterValue.restype = wintypes.DWORD
 
 
 class PDH_FMT_COUNTERVALUE(ctypes.Structure):
@@ -229,6 +229,24 @@ def snapshot(drive: str | None = None) -> dict[str, Any]:
         data = _sampler.sample(drive)
     data.update(clock_fields())
     return data
+
+
+def apply_argus(snap: dict[str, Any]) -> dict[str, float]:
+    data = argus_stats.client.overview()
+    if not data:
+        return {}
+    try:
+        fields, drives = argus_stats.readings(data, snap.get("gpuN", ""), _short_gpu_name,
+                                             snap.get("diskN"))
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}
+    selected = snap.get("diskN")
+    if selected in drives:
+        fields["diskIo"] = drives[selected]
+    if fields:
+        snap.update(fields)
+        snap["source"] = "Argus"
+    return drives
 
 
 def list_disks() -> list[dict[str, Any]]:
@@ -377,63 +395,15 @@ def _disk_usage(root: str) -> tuple[float, float, float] | None:
     return 100.0 * used / total, used, total
 
 
-class _DriveIoQuery:
-    r"""\LogicalDisk(X:)\% Disk Time —— 每个盘一条计数器。
-
-    和单盘 diskIo 同源（都是"磁盘忙时间占比"），只是按盘分别取。
-    盘符集合变化时整体重建（PDH 不支持删计数器）。
-    """
-
-    def __init__(self, letters: list[str]) -> None:
-        self.hquery = ctypes.c_void_p()
-        self.handles: dict[str, ctypes.c_void_p] = {}
-        self.letters = list(letters)
-        self._ready = False
-        if pdh.PdhOpenQueryW(None, None, ctypes.byref(self.hquery)) != ERROR_SUCCESS:
-            return
-        for letter in self.letters:
-            handle = ctypes.c_void_p()
-            path = "\\LogicalDisk(" + letter + ")\\% Disk Time"
-            if pdh.PdhAddEnglishCounterW(self.hquery, path, None, ctypes.byref(handle)) == ERROR_SUCCESS:
-                self.handles[letter] = handle
-        self._ready = bool(self.handles)
-        if self._ready:
-            pdh.PdhCollectQueryData(self.hquery)
-
-    def sample(self) -> dict[str, float]:
-        out: dict[str, float] = {}
-        if not self._ready:
-            return out
-        if pdh.PdhCollectQueryData(self.hquery) != ERROR_SUCCESS:
-            return out
-        for letter, handle in self.handles.items():
-            value = _pdh_single(handle)
-            if value is not None:
-                out[letter] = round(min(100.0, max(0.0, float(value))), 1)
-        return out
-
-
-_drive_io_query: _DriveIoQuery | None = None
-
-
 def drive_io(letters: list[str]) -> dict[str, float]:
-    """每个盘的 IO 占用百分比（% Disk Time）。"""
-    global _drive_io_query
-    want: list[str] = []
-    for raw in letters:
-        text = str(raw or "").strip()
-        if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
-            letter = text[:2].upper()
-            if letter not in want:
-                want.append(letter)
-    if not want:
-        return {}
-    if _drive_io_query is None or _drive_io_query.letters != want:
-        _drive_io_query = _DriveIoQuery(want)
-    return _drive_io_query.sample()
+    """Read the last snapshot's per-volume counters without polling PDH again."""
+    want = {str(raw or "").strip()[:2].upper() for raw in letters}
+    with _lock:
+        values = _sampler.drive_busy if _sampler is not None else {}
+        return {name: busy for name, busy in values.items() if name in want}
 
 
-def drive_rows(drives: list[str]) -> list[list]:
+def drive_rows(drives: list[str], snap: dict[str, Any] | None = None) -> list[list]:
     """[[盘符, IO%, 占用%], ...]，最多 4 个盘。
 
     监视页的"多盘"卡片默认显示 IO，点一下切成占用率；两个值都发过去，
@@ -457,31 +427,46 @@ def drive_rows(drives: list[str]) -> list[list]:
     io = drive_io(names)
     rows: list[list] = []
     for name in names:
-        usage = None
-        try:
-            usage = _disk_usage(_drive_root(name))
-        except Exception:
-            usage = None
+        if snap and name == snap.get("diskN") and "disk" in snap:
+            used = snap["disk"]
+        else:
+            try:
+                usage = _disk_usage(_drive_root(name))
+            except Exception:
+                usage = None
+            used = usage[0] if usage is not None else None
         rows.append([
             name,
             float(io.get(name, -1.0)),
-            round(float(usage[0]), 1) if usage is not None else -1.0,
+            round(float(used), 1) if used is not None else -1.0,
         ])
     return rows
+
+
+def _cpu_model() -> str:
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0])
+    except OSError:
+        return ""
+    # Keep the model number and suffix, omit frequency and trademark clutter.
+    name = re.sub(r"\((?:R|TM)\)|\bCPU\b|@.*$|\s+with Radeon.*$|\s+\d+-Core Processor.*$", "", name, flags=re.I)
+    return " ".join(name.split()).removeprefix("Intel ").removeprefix("AMD ")
 
 
 class _Sampler:
     def __init__(self) -> None:
         self._last_net = None
         self._last_net_at = 0.0
+        self.drive_busy: dict[str, float] = {}
         self._cpu_prev: tuple[int, int] | None = None
         self._pdh = _PdhQuery()
         self._nvml = _Nvml()
         self._adl = _Adl()
         self._mahm = _Mahm()
-        if psutil is not None:
-            psutil.cpu_percent(interval=None)
-        self._read_cpu_times()
+        self._cpu_model = _cpu_model()
+        self._cpu_prev = self._read_cpu_times()
         self._pdh.collect()
 
     def sample(self, drive: str | None = None) -> dict[str, Any]:
@@ -489,13 +474,10 @@ class _Sampler:
         ram = self._ram()
         root = _drive_root(drive)
         usage = _disk_usage(root)
-        if usage is None:
-            usage = _disk_usage(_drive_root(None)) or (0.0, 0.0, 0.0)
-            root = _drive_root(None)
-        disk, disk_used, disk_total = usage
         letter = root[:2]
         net_down, net_up = self._net()
         pdh = self._pdh.collect()
+        self.drive_busy = pdh.get("drive_busy", {})
         overlay = self._mahm.read()
         cpu_temp = None
         if overlay:
@@ -508,20 +490,24 @@ class _Sampler:
             "ram": round(ram[0], 1),
             "ramU": round(ram[1], 1),
             "ramT": round(ram[2], 1),
-            "disk": round(disk, 1),
             "diskN": letter,
-            "diskU": round(disk_used, 1),
-            "diskT": round(disk_total, 1),
             "netD": int(net_down),
             "netU": int(net_up),
             "up": int(self._uptime()),
             "cores": int(self._cores()),
         }
+        if usage is not None:
+            disk, disk_used, disk_total = usage
+            out.update(disk=round(disk, 1), diskU=round(disk_used, 1), diskT=round(disk_total, 1))
+        if self._cpu_model:
+            out["cpuN"] = self._cpu_model
+        for field in ("diskRead", "diskWrite"):
+            if letter in pdh.get(field, {}):
+                out[field] = pdh[field][letter]
         if cpu_temp is not None:
             out["cpuT"] = round(float(cpu_temp), 1)
-        disk_io = pdh.get("diskIo")
-        if isinstance(disk_io, (int, float)):
-            out["diskIo"] = round(min(100.0, max(0.0, float(disk_io))), 1)
+        if letter in self.drive_busy:
+            out["diskIo"] = self.drive_busy[letter]
         if gpu_u is not None:
             out["gpu"] = round(min(100.0, max(0.0, float(gpu_u))), 1)
         if gpu_t is not None:
@@ -530,6 +516,8 @@ class _Sampler:
             out["gpuN"] = gpu_n
         if vram is not None:
             out["vram"] = round(min(100.0, max(0.0, float(vram))), 1)
+            if self._nvml.memory_mib:
+                out["vramU"], out["vramT"] = self._nvml.memory_mib
         if gpu_w is not None:
             out["gpuW"] = round(float(gpu_w), 1)
         if gpu_fan is not None:
@@ -537,11 +525,7 @@ class _Sampler:
         return out
 
     def _cpu_usage(self) -> float:
-        if psutil is not None:
-            try:
-                return float(psutil.cpu_percent(interval=None))
-            except Exception:
-                pass
+        # Stats workers change thread each sample. Keep the baseline on the sampler.
         idle, total = self._read_cpu_times()
         prev = self._cpu_prev
         self._cpu_prev = (idle, total)
@@ -649,16 +633,39 @@ class _Sampler:
         return usage, temp, _short_gpu_name(name), vram, watts, fan
 
 
+_ENGINE_ID = re.compile(r"(?:^|_)(luid_[^_]+_[^_]+_phys_\d+_eng_\d+)(?=_|$)")
+
+
+def _busiest_engine(items: list[tuple[str, float]]) -> float | None:
+    """Sum processes on each GPU engine. Engines on different GPUs run in parallel."""
+    totals: dict[str, float] = {}
+    peak = None
+    for name, value in items:
+        if value < 0 or not math.isfinite(value):
+            continue
+        match = _ENGINE_ID.search(name.lower())
+        if match:
+            key = match.group(1)
+            value += totals.get(key, 0.0)
+            totals[key] = value
+        if peak is None or value > peak:
+            peak = value
+    return min(100.0, peak) if peak is not None else None
+
+
 class _PdhQuery:
     def __init__(self) -> None:
         self.hquery = ctypes.c_void_p()
         self.gpu = ctypes.c_void_p()
         self.temps = ctypes.c_void_p()
         self.temps_hi = ctypes.c_void_p()
-        self.disk = ctypes.c_void_p()
+        self.volumes = ctypes.c_void_p()
+        self.disk_read = ctypes.c_void_p()
+        self.disk_write = ctypes.c_void_p()
         self._ready = False
         if pdh.PdhOpenQueryW(None, None, ctypes.byref(self.hquery)) != ERROR_SUCCESS:
             return
+        weakref.finalize(self, pdh.PdhCloseQuery, self.hquery)
         pdh.PdhAddEnglishCounterW(
             self.hquery, "\\GPU Engine(*)\\Utilization Percentage", None, ctypes.byref(self.gpu)
         )
@@ -671,8 +678,15 @@ class _PdhQuery:
         pdh.PdhAddEnglishCounterW(
             self.hquery, "\\Thermal Zone Information(*)\\Temperature", None, ctypes.byref(self.temps)
         )
+        # Keep all volumes warm across drive selection and layout changes.
         pdh.PdhAddEnglishCounterW(
-            self.hquery, "\\PhysicalDisk(_Total)\\% Disk Time", None, ctypes.byref(self.disk)
+            self.hquery, r"\LogicalDisk(*)\% Disk Time", None, ctypes.byref(self.volumes)
+        )
+        pdh.PdhAddEnglishCounterW(
+            self.hquery, r"\LogicalDisk(*)\Disk Read Bytes/sec", None, ctypes.byref(self.disk_read)
+        )
+        pdh.PdhAddEnglishCounterW(
+            self.hquery, r"\LogicalDisk(*)\Disk Write Bytes/sec", None, ctypes.byref(self.disk_write)
         )
         self._ready = True
         pdh.PdhCollectQueryData(self.hquery)
@@ -683,16 +697,9 @@ class _PdhQuery:
             return out
         if pdh.PdhCollectQueryData(self.hquery) != ERROR_SUCCESS:
             return out
-        gpu_items = _pdh_array(self.gpu)
-        engine = 0.0
-        for name, value in gpu_items:
-            lowered = name.lower()
-            if "engtype_3d" in lowered or lowered.endswith("_3d"):
-                engine += max(0.0, value)
-        if gpu_items:
-            out["gpu"] = min(100.0, engine) if engine > 0 else min(
-                100.0, max((v for _n, v in gpu_items), default=0.0)
-            )
+        engine = _busiest_engine(_pdh_array(self.gpu))
+        if engine is not None:
+            out["gpu"] = engine
         temps: list[float] = []
         for _name, value in _pdh_array(self.temps_hi):
             celsius = value / 10.0 - 273.15
@@ -706,9 +713,17 @@ class _PdhQuery:
                     temps.append(celsius)
         if temps:
             out["temps"] = temps
-        disk = _pdh_single(self.disk)
-        if disk is not None:
-            out["diskIo"] = disk
+        for field, counter in (("diskRead", self.disk_read), ("diskWrite", self.disk_write)):
+            out[field] = {
+                name.upper(): round(value)
+                for name, value in _pdh_array(counter)
+                if re.fullmatch(r"[A-Za-z]:", name) and math.isfinite(value) and value >= 0
+            }
+        out["drive_busy"] = {
+            name.upper(): round(min(100.0, value), 1)
+            for name, value in _pdh_array(self.volumes)
+            if re.fullmatch(r"[A-Za-z]:", name) and math.isfinite(value) and value >= 0
+        }
         return out
 
 
@@ -737,19 +752,9 @@ def _pdh_array(counter: ctypes.c_void_p) -> list[tuple[str, float]]:
             value = float(item.FmtValue.doubleValue)
         except Exception:
             continue
-        if item.FmtValue.CStatus == 0:
+        if item.FmtValue.CStatus in (0, 1) and math.isfinite(value):
             out.append((name, value))
     return out
-
-
-def _pdh_single(counter: ctypes.c_void_p) -> float | None:
-    if not counter:
-        return None
-    value = PDH_FMT_COUNTERVALUE()
-    status = pdh.PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, ctypes.byref(value))
-    if status != ERROR_SUCCESS or value.CStatus != 0:
-        return None
-    return float(value.doubleValue)
 
 
 def _pick_temp(temps: list[float]) -> float | None:
@@ -857,6 +862,7 @@ def mahm_live() -> bool:
 
 class _Nvml:
     def __init__(self) -> None:
+        self.memory_mib = None
         self.dll = None
         self.ok = False
         for name in ("nvml.dll", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"):
@@ -890,9 +896,11 @@ class _Nvml:
             if int(self.dll.nvmlDeviceGetTemperature(handle, NVML_TEMPERATURE_GPU, ctypes.byref(temp))) != 0:
                 return None
             vram = None
+            self.memory_mib = None
             mem = NVMLMemory()
             if int(self.dll.nvmlDeviceGetMemoryInfo(handle, ctypes.byref(mem))) == 0 and mem.total:
                 vram = 100.0 * mem.used / mem.total
+                self.memory_mib = (round(mem.used / 1048576, 1), round(mem.total / 1048576, 1))
             watts = None
             mw = ctypes.c_uint()
             try:

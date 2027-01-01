@@ -17,6 +17,7 @@ import android.view.WindowManager;
 public class MainActivity extends Activity {
     private static volatile MainActivity foreground;
     private StatusHudView hud;
+    private ClockDrawer drawer;
     private boolean appliedUpsideDown;
     private int appliedSysRotation = Integer.MIN_VALUE;
     private boolean appliedLightTheme;
@@ -27,9 +28,9 @@ public class MainActivity extends Activity {
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            // 空闲时没必要 20fps 全屏自绘（MT8167 + 1GB 内存上很吃 CPU）：
-            // 镜像/弹窗要流畅 -> 60fps；录音时电平条要跟手 -> 20fps；
-            // 有电脑数据 -> ~8fps（走折线/数字）；完全空闲 -> 4fps（只走时钟）。
+            // 串行处理后台线程的刷新请求，避免恢复前台后同时跑多个定时器。
+            handler.removeCallbacks(this);
+            if (foreground != MainActivity.this) return;
             long delay = 250;
             if (hud != null) {
                 boolean want = BridgeService.STATE.upsideDown;
@@ -44,14 +45,21 @@ public class MainActivity extends Activity {
                 if (light != appliedLightTheme) {
                     applyChromeColors(light);
                 }
-                if (BridgeService.STATE.screenMirror || BridgeService.STATE.toastOverlay) {
+                boolean covered = drawer.tick(BridgeService.STATE.clientConnected, want);
+                if (!BridgeService.STATE.clientConnected || covered) {
+                    // 断开时总是显示时钟。对齐下一整秒，不受已保存的镜像模式影响。
+                    delay = 1000L - System.currentTimeMillis() % 1000L;
+                } else if (BridgeService.STATE.avcPlaying && !BridgeService.STATE.toastOverlay) {
+                    // Only poll for settings changes, disconnects and stalled playback.
+                    delay = 200;
+                } else if (BridgeService.STATE.screenMirror || BridgeService.STATE.toastOverlay) {
                     delay = 16;
                 } else if (BridgeService.STATE.recording) {
                     delay = 50;
                 } else if (BridgeService.STATE.hasPcStats()) {
                     delay = 120;
                 }
-                if (hud.isShown()) {
+                if (!covered && hud.isShown()) {
                     hud.invalidate();
                 }
             }
@@ -64,13 +72,22 @@ public class MainActivity extends Activity {
         if (activity == null) {
             return;
         }
-        StatusHudView view = activity.hud;
-        if (view == null) {
+        // The tick coalesces concurrent requests on the main thread.
+        activity.handler.post(activity.tick);
+    }
+
+    static void revealScreen(android.content.Context context) {
+        MainActivity activity = foreground;
+        if (activity == null) {
+            BridgeService.showUi(context);
             return;
         }
-        view.postInvalidate();
-        activity.handler.removeCallbacks(activity.tick);
-        activity.handler.post(activity.tick);
+        activity.handler.post(() -> {
+            if (activity != foreground || activity.hud == null) return;
+            activity.drawer.reset();
+            activity.hud.closePanels();
+            activity.handler.post(activity.tick);
+        });
     }
 
     static void applySysRotation() {
@@ -95,6 +112,7 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                 | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
         BridgeService.STATE.apkVersion = AppVersion.read(this);
+        ClockWallpaper.prepare(getResources());
         hud = new StatusHudView(this);
         hud.setListener(new StatusHudView.Listener() {
             @Override
@@ -132,7 +150,13 @@ public class MainActivity extends Activity {
                 BridgeService.sendToastDismiss();
             }
         });
-        setContentView(hud);
+        android.widget.FrameLayout layers = new android.widget.FrameLayout(this);
+        android.view.SurfaceView video = new android.view.SurfaceView(this);
+        video.getHolder().addCallback(AvcVideo.INSTANCE);
+        layers.addView(video, -1, -1);
+        layers.addView(hud, -1, -1);
+        drawer = new ClockDrawer(this, new ScreenSlide(this, layers, video, hud), hud);
+        setContentView(drawer);
         BridgeService.STATE.upsideDown = DisplayPrefs.isUpsideDown(this);
         BridgeService.STATE.lightTheme = DisplayPrefs.isLightTheme(this);
         BridgeService.STATE.sysRotation = DisplayPrefs.sysRotation(this);
@@ -141,8 +165,14 @@ public class MainActivity extends Activity {
             DisplayPrefs.setUiHidden(this, false);
             BridgeService.STATE.flushStatus = true;
         }
-        BridgeService.STATE.screenMirror = DisplayPrefs.isScreenMirror(this);
+        // Reopening the Activity must not replace a live extended view with the saved mode.
+        synchronized (BridgeService.STATE) {
+            if (!BridgeService.STATE.desktopActive) {
+                BridgeService.STATE.screenMirror = DisplayPrefs.isScreenMirror(this);
+            }
+        }
         BridgeService.STATE.autoHideMute = DisplayPrefs.isAutoHideMute(this);
+        BridgeService.STATE.playMeter = DisplayPrefs.playMeter(this);
         BridgeService.STATE.bootStart = DisplayPrefs.isBootStart(this);
         BridgeService.loadClockPrefs(this);
         DisplayPrefs.loadHudStyle(this, BridgeService.STATE.hudStyle);
@@ -165,6 +195,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(tick);
+        if (drawer != null) drawer.reset();
         if (foreground == this) {
             foreground = null;
         }
@@ -230,6 +261,7 @@ public class MainActivity extends Activity {
     }
 
     private void consumeSystemExit() {
+        if (drawer != null && drawer.closeIfShown()) return;
         if (hud != null) {
             hud.handleBack();
         }
@@ -283,6 +315,7 @@ public class MainActivity extends Activity {
             hud.setPivotX(hud.getWidth() / 2f);
             hud.setPivotY(hud.getHeight() / 2f);
             hud.setRotation(upsideDown ? 180f : 0f);
+            AvcVideo.INSTANCE.updateRotation();
         });
     }
 

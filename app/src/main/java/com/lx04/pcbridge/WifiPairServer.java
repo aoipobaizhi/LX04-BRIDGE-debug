@@ -61,6 +61,8 @@ final class WifiPairServer {
     private Thread thread;
     private volatile String pin = "";
     private volatile String authorizedIp = "";
+    interface CursorReceiver { void receive(byte[] packet); }
+    volatile CursorReceiver cursorReceiver;
     /** 本机局域网地址做缓存：设置页每帧都要显示它，不能每帧枚举网卡。 */
     private volatile String cachedIp = "";
     private long cachedIpAt;
@@ -266,6 +268,14 @@ final class WifiPairServer {
 
     private void handle(DatagramPacket packet, DatagramSocket sock) {
         try {
+            byte[] b = packet.getData();
+            if (packet.getLength() == 32 && b[0] == 'L' && b[1] == 'X' && b[2] == 'C' && b[3] == '1') {
+                CursorReceiver receiver = cursorReceiver;
+                if (receiver != null && packet.getAddress().getHostAddress().equals(authorizedIp)) {
+                    receiver.receive(b);
+                }
+                return;
+            }
             String text = new String(packet.getData(), packet.getOffset(), packet.getLength(),
                     StandardCharsets.UTF_8);
             JSONObject json = new JSONObject(text);

@@ -181,15 +181,17 @@ final class CardEditor {
         canvas.drawRoundRect(panelRect, dp(16), dp(16), panel);
 
         headerRect.set(panelRect.left, panelRect.top, panelRect.right, panelRect.top + dp(44));
-        String name = HudStyle.DEFAULT_TITLES[Math.max(0, Math.min(3, slot))];
+        String name = "卡片 " + (slot + 1) + "  ·  ";
+        name += page == PAGE_MAIN ? HudStyle.metricLabel(BridgeService.STATE.hudStyle.metric(slot))
+                : page == PAGE_METRIC ? "选择主指标" : page == PAGE_SUB ? "选择副指标" : "选择折线指标";
         text.setTextSize(dp(18));
         text.setColor(light ? 0xFF1A2438 : 0xFFE8EEF8);
-        canvas.drawText((page == PAGE_MAIN ? "编辑  " : "选择  ") + name,
+        canvas.drawText(name,
                 panelRect.left + dp(16), headerRect.top + dp(30), text);
         if (page != PAGE_MAIN) {
             label.setTextSize(dp(11));
             label.setColor(light ? 0xFF5A6B84 : 0xFF8FA0BE);
-            String hint = "上下滑动查看更多";
+            String hint = "点此返回";
             float hw = label.measureText(hint);
             canvas.drawText(hint, panelRect.right - dp(16) - hw, headerRect.top + dp(28), label);
         }
@@ -234,7 +236,7 @@ final class CardEditor {
         float start = y;
         label.setTextSize(dp(12));
         label.setColor(light ? 0xFF5A6B84 : 0xFF8FA0BE);
-        y = drawLabeledRow(canvas, draw, "大字内容", y, metricRect,
+        y = drawLabeledRow(canvas, draw, "主指标", y, metricRect,
                 HudStyle.metricLabel(style.metric(slot)));
         boolean shift = style.valueShift(slot);
         y = drawLabeledPalette(canvas, draw, shift ? "低占用颜色" : "大字颜色", y, valueSwatches,
@@ -251,7 +253,7 @@ final class CardEditor {
         }
         y = drawSwitchRow(canvas, draw, "大字变色", y, shiftRect, shift);
         y = drawSubSection(canvas, draw, y, style);
-        y = drawLabeledPalette(canvas, draw, "字母颜色", y, titleSwatches,
+        y = drawLabeledPalette(canvas, draw, "标题颜色", y, titleSwatches,
                 style.titleColor(slot), light ? 0xFF5A6B84 : 0xFF8FA0BE);
         y += dp(12);
         y = drawStepper(canvas, draw, "大字大小", y, valueMinus, valuePlus, style.valueSize(slot));
@@ -261,6 +263,7 @@ final class CardEditor {
         String chartLabel = style.rawChartMetric(slot).isEmpty()
                 ? HudStyle.metricLabel(HudStyle.CHART_FOLLOW)
                 : HudStyle.metricLabel(style.rawChartMetric(slot));
+        if (style.chartMetric(slot).isEmpty()) chartLabel = "主指标无折线，可单独选择";
         y = drawLabeledRow(canvas, draw, "折线内容", y, chartMetricRect, chartLabel);
         return y - start + dp(8);
     }
@@ -279,7 +282,7 @@ final class CardEditor {
 
     private float drawSubSection(Canvas canvas, boolean draw, float y, HudStyle style) {
         if (draw) {
-            canvas.drawText("小字内容", panelRect.left + dp(16), y + dp(12), label);
+            canvas.drawText("副指标", panelRect.left + dp(16), y + dp(12), label);
         }
         y += dp(18);
         int count = style.editorSubCount(slot);
@@ -369,11 +372,16 @@ final class CardEditor {
         return y + h + dp(12);
     }
 
+    private int listColumns() {
+        return viewport.width() >= dp(420) ? 3 : viewport.width() >= dp(280) ? 2 : 1;
+    }
+
     private void drawList(Canvas canvas, boolean includeNone) {
         viewport.set(panelRect.left + dp(8), headerRect.bottom, panelRect.right - dp(8), panelRect.bottom - dp(10));
         int count = listCount(includeNone);
-        float itemH = dp(36);
-        contentHeight = count * itemH;
+        int columns = listColumns();
+        float itemH = dp(44), itemW = viewport.width() / columns;
+        contentHeight = ((count + columns - 1) / columns) * itemH;
         listScroll = clamp(listScroll, maxScroll());
 
         canvas.save();
@@ -388,22 +396,24 @@ final class CardEditor {
         } else {
             current = style.metric(slot);
         }
+        RectF hit = new RectF();
         for (int i = 0; i < count; i++) {
             String key = listKey(includeNone, i);
-            float top = viewport.top - listScroll + i * itemH;
+            float left = viewport.left + (i % columns) * itemW;
+            float top = viewport.top - listScroll + (i / columns) * itemH;
             float bottom = top + itemH;
             if (bottom < viewport.top || top > viewport.bottom) {
                 continue;
             }
             boolean on = key.equals(current);
-            if (on) {
-                card.setColor(light ? 0xFFD5E8DA : 0xFF1E3A2F);
-                RectF hit = new RectF(viewport.left + dp(6), top + dp(2), viewport.right - dp(6), bottom - dp(2));
-                canvas.drawRoundRect(hit, dp(8), dp(8), card);
-            }
+            card.setColor(on ? (light ? 0xFFD5F4E4 : 0xFF154D43) : (light ? 0xFFE8EEF5 : 0xFF25344B));
+            hit.set(left + dp(4), top + dp(3), left + itemW - dp(4), bottom - dp(3));
+            canvas.drawRoundRect(hit, dp(9), dp(9), card);
             text.setTextSize(dp(15));
-            text.setColor(on ? 0xFF3DDC97 : (light ? 0xFF1A2438 : 0xFFE8EEF8));
-            canvas.drawText(HudStyle.metricLabel(key), viewport.left + dp(16), top + itemH * 0.68f, text);
+            text.setColor(on ? (light ? 0xFF006247 : 0xFF79F7C7) : (light ? 0xFF1A2438 : 0xFFE8EEF8));
+            String title = HudStyle.metricLabel(key);
+            canvas.drawText(title, hit.centerX() - text.measureText(title) * .5f,
+                    hit.centerY() - (text.ascent() + text.descent()) * .5f, text);
         }
         canvas.restore();
         drawScrollBar(canvas);
@@ -533,8 +543,10 @@ final class CardEditor {
             if (viewport.contains(x, y)) {
                 boolean sub = page == PAGE_SUB;
                 int count = listCount(sub);
-                float itemH = dp(36);
-                int index = (int) ((y - viewport.top + listScroll) / itemH);
+                int columns = listColumns();
+                int row = (int) ((y - viewport.top + listScroll) / dp(44));
+                int col = (int) ((x - viewport.left) * columns / viewport.width());
+                int index = row * columns + col;
                 if (index >= 0 && index < count) {
                     pickList(index);
                 }

@@ -28,6 +28,8 @@ public class StatusHudView extends View {
     }
 
     private Listener listener;
+    private final StandbyClock clock = new StandbyClock();
+    private boolean clockTouch;
     private final CardEditor editor = new CardEditor(this);
     private final AppMenu menu = new AppMenu(this);
     private final RectF[] cardRects = new RectF[] {
@@ -73,6 +75,9 @@ public class StatusHudView extends View {
     private boolean lightTheme;
     private boolean wasMirroring;
     private boolean muteRevealTap;
+    private boolean controlTap;
+    private float controlX, controlY;
+    private int controlsAtDown;
     private boolean pointerDown;
     private final RectF toastCard = new RectF();
     private final RectF[] toastBtnRects = new RectF[] {
@@ -149,7 +154,7 @@ public class StatusHudView extends View {
         } else {
             bg.setColor(0xFF0B1220);
             panel.setColor(0xFF141C2E);
-            cardPaint.setColor(0xFF1A2438);
+            cardPaint.setColor(0xFF2D3D56);
             meterBg.setColor(0xFF1E2A44);
             colButton = 0xFF223154;
             colButtonMute = 0xFF5B2A38;
@@ -177,8 +182,21 @@ public class StatusHudView extends View {
         }
         int w = getWidth();
         int h = getHeight();
-        canvas.drawRect(0, 0, w, h, bg);
+        if (!s.clientConnected || s.toastOverlay || (s.screenMirror && !s.avcPlaying))
+            canvas.drawRect(0, 0, w, h, bg);
 
+        if (!s.clientConnected) {
+            wasMirroring = false;
+            if (editor.isOpen()) editor.close();
+            if (pressSlot >= 0) {
+                touchHandler.removeCallbacks(longPress);
+                pressSlot = tapSlot = -1;
+            }
+            clock.draw(canvas, w, h, s);
+            menu.draw(canvas, w, h, lightTheme);
+            return;
+        }
+        clock.connected();
         if (!s.screenMirror && !s.toastOverlay) {
             wasMirroring = false;
         }
@@ -192,6 +210,11 @@ public class StatusHudView extends View {
             return;
         }
 
+        drawDetails(canvas, w, h, s);
+    }
+
+    void drawDetails(Canvas canvas, int w, int h, BridgeState s) {
+        canvas.drawRect(0, 0, w, h, bg);
         boolean customBg = HudBackground.INSTANCE.hasImage();
         HudBackground.INSTANCE.draw(canvas, w, h);
         int hudAlpha = HudBackground.INSTANCE.alpha255();
@@ -221,28 +244,51 @@ public class StatusHudView extends View {
 
         float clockLeft = drawClock(canvas, w, dp(27), colText, dp(13));
 
-        if (s.hasPcStats()) {
+        boolean hasStats = s.hasPcStats();
+        if (hasStats) {
             String host = s.pcName.isEmpty() ? "电脑" : s.pcName;
             String up = formatUptime(s.pcUptime);
-            String mid = host + (up.isEmpty() ? "" : "  ·  " + up);
+            String mid = host + (s.argus ? "  ·  Argus" : "") + (up.isEmpty() ? "" : "  ·  " + up);
             dim.setTextSize(dp(11));
-            canvas.drawText(clip(dim, mid, Math.max(0f, clockLeft - dp(12) - dp(110))),
-                    dp(110), dp(27), dim);
+            BridgeState.PlugReading plug = s.plug;
+            float end = plug == null ? clockLeft : drawPlug(canvas, plug, clockLeft);
+            float available = end - dp(12) - dp(110);
+            if (plug != null && dim.measureText(mid) > available) {
+                mid = host + (s.argus ? "  ·  Argus" : "");
+                if (s.argus && dim.measureText(mid) > available) mid = "Argus";
+            }
+            if (available >= dim.measureText("…")) {
+                canvas.drawText(clip(dim, mid, available), dp(110), dp(27), dim);
+            }
         }
 
         float mutePad = dp(12);
         float muteBar = dp(52);
-        float shown = ease(muteChrome);
+        int controls = s.audioControls & 3;
+        float shown = controls == 0 ? 0f : ease(muteChrome);
         float shownTop = h - mutePad - muteBar;
         float hiddenTop = h - mutePad;
         float muteTop = hiddenTop + (shownTop - hiddenTop) * shown;
         float slide = (1f - shown) * muteBar;
         float muteGap = dp(10);
-        micMuteRect.set(dp(18), shownTop + slide, w / 2f - muteGap / 2f, h - mutePad + slide);
-        spkMuteRect.set(w / 2f + muteGap / 2f, shownTop + slide, w - dp(18), h - mutePad + slide);
+        micMuteRect.setEmpty();
+        spkMuteRect.setEmpty();
+        if ((controls & 1) != 0) {
+            micMuteRect.set(dp(18), shownTop + slide,
+                    controls == 3 ? w / 2f - muteGap / 2f : w - dp(18), h - mutePad + slide);
+        }
+        if ((controls & 2) != 0) {
+            spkMuteRect.set(controls == 3 ? w / 2f + muteGap / 2f : dp(18),
+                    shownTop + slide, w - dp(18), h - mutePad + slide);
+        }
         resetRect.setEmpty();
-        if (s.hasPcStats()) {
+        if (hasStats) {
             drawHardware(canvas, s, w, h, muteTop);
+        } else if (s.pcStatsValid) {
+            // Never present expired samples, or pretend an audio page was requested.
+            dim.setTextSize(dp(17));
+            String pending = "等待电脑更新硬件信息…";
+            canvas.drawText(pending, (w - dim.measureText(pending)) * .5f, h * .5f, dim);
         } else {
             drawClassic(canvas, s, w, h, muteTop);
         }
@@ -281,6 +327,24 @@ public class StatusHudView extends View {
         }
     }
 
+    void closePanels() {
+        touchHandler.removeCallbacks(longPress);
+        pressSlot = tapSlot = -1;
+        menu.close();
+        if (editor.isOpen()) editor.close();
+        invalidate();
+    }
+
+    boolean canPullClock() {
+        BridgeState state = BridgeService.STATE;
+        return !state.toastOverlay && !state.uiHidden
+                && !editor.isOpen() && !menu.blocksHud();
+    }
+
+    void openQuickSettings(Runnable back) {
+        menu.openSettings(back);
+    }
+
     void handleBack() {
         if (editor.isOpen()) {
             editor.close();
@@ -312,7 +376,7 @@ public class StatusHudView extends View {
             return 1f;
         }
         long now = android.os.SystemClock.uptimeMillis();
-        if (menu.blocksHud() || editor.isOpen()) {
+        if ((menu.blocksHud() && !menu.settingsVisible()) || editor.isOpen()) {
             muteInteractAt = now;
             touchHandler.removeCallbacks(hideMuteBar);
             touchHandler.postDelayed(hideMuteBar, MUTE_SHOW_MS);
@@ -328,6 +392,11 @@ public class StatusHudView extends View {
     }
 
     private boolean advanceMuteChrome() {
+        if (BridgeService.STATE.audioControls == 0) {
+            muteChrome = 0f;
+            muteInteractAt = lastMuteAnimMs = 0;
+            return false;
+        }
         float target = desiredMuteChrome();
         long now = android.os.SystemClock.uptimeMillis();
         float dt = lastMuteAnimMs == 0 ? 0f : Math.min(0.05f, (now - lastMuteAnimMs) / 1000f);
@@ -396,7 +465,7 @@ public class StatusHudView extends View {
             return;
         }
         bg.setColor(0xFF000000);
-        canvas.drawRect(0, 0, w, h, bg);
+        if (!s.avcPlaying) canvas.drawRect(0, 0, w, h, bg);
         bg.setColor(lightTheme ? 0xFFF3F5F8 : 0xFF0B1220);
         boolean hasFrame = ScreenMirror.INSTANCE.hasFrame();
         if (hasFrame) {
@@ -425,6 +494,18 @@ public class StatusHudView extends View {
             float clockLeft = drawClock(canvas, w, dp(21), barText, dp(13));
             text.setTextSize(dp(13));
             text.setColor(barText);
+            String hint = "左右切屏 · 下滑回详情";
+            if (s.virtualDesktop && s.desktopTouchEnabled && hasFrame && !s.desktopFailed) {
+                hint = s.desktopTouchSession != 0 && !ScreenMirror.INSTANCE.stale()
+                        ? "双指横滑切屏 · 双指下滑返回" : "触控待连接 · 单指下滑返回";
+            }
+            float hintWidth = text.measureText(hint);
+            if (clockLeft - dp(46) - hintWidth > dp(162)) {
+                float hintLeft = (w - hintWidth) / 2f;
+                hintLeft = Math.min(hintLeft, clockLeft - dp(16) - hintWidth);
+                canvas.drawText(hint, hintLeft, dp(21), text);
+                clockLeft = hintLeft;
+            }
             canvas.drawText(clip(text, title, Math.max(0f, clockLeft - dp(12) - dp(30))),
                     dp(30), dp(21), text);
             text.setColor(colText);
@@ -435,8 +516,12 @@ public class StatusHudView extends View {
 
         if (!s.clientConnected) {
             drawMirrorMessage(canvas, w, h, "等待上位机", "连接电脑后开始同步画面");
+        } else if (s.virtualDesktop && s.desktopFailed) {
+            drawMirrorMessage(canvas, w, h, s.mirrorTitle, "轻点画面立即重试");
         } else if (!hasFrame) {
-            drawMirrorMessage(canvas, w, h, "正在等待电脑画面…", "从右侧滑出菜单可关闭");
+            String notice = s.virtualDesktop && !s.mirrorTitle.isEmpty()
+                    ? s.mirrorTitle : (s.virtualDesktop ? "正在准备扩展桌面…" : "正在等待电脑画面…");
+            drawMirrorMessage(canvas, w, h, notice, "从右侧滑出菜单可关闭");
         } else if (ScreenMirror.INSTANCE.stale()) {
             drawMirrorMessage(canvas, w, h, "画面中断", "从右侧滑出菜单可关闭");
         }
@@ -501,8 +586,10 @@ public class StatusHudView extends View {
             cardH = Math.max(dp(100), h - dp(28) - y);
         }
         toastCard.set(x, y, x + cardW, y + cardH);
+        int savedCardColor = cardPaint.getColor();
         cardPaint.setColor(cardBg);
         canvas.drawRoundRect(toastCard, dp(16), dp(16), cardPaint);
+        cardPaint.setColor(savedCardColor);
 
         float cy = y + pad;
         if (!app.isEmpty()) {
@@ -548,7 +635,6 @@ public class StatusHudView extends View {
         float hw = dim.measureText(hint);
         canvas.drawText(hint, w / 2f - hw / 2f, h - dp(14), dim);
         dim.setColor(colDim);
-        cardPaint.setColor(light ? 0xFFE8EEF5 : 0xFF1A2438);
         button.setColor(colButton);
     }
 
@@ -617,7 +703,7 @@ public class StatusHudView extends View {
     }
 
     private void drawMuteButton(Canvas canvas, RectF rect, boolean muted, String label, float alpha) {
-        if (alpha <= 0.02f) {
+        if (rect.isEmpty() || alpha <= 0.02f) {
             return;
         }
         int a = Math.max(1, Math.min(255, (int) (255 * alpha)));
@@ -664,12 +750,45 @@ public class StatusHudView extends View {
                     formatMetricFoot(s, metric), metricUsage(s, metric), i);
         }
 
-        dim.setTextSize(dp(12));
         float meterTop = muteTop - meterH;
-        canvas.drawText("↓ " + formatRate(s.pcNetDown) + "  ↑ " + formatRate(s.pcNetUp),
-                dp(18), meterTop + dp(14), dim);
-        playRect.set(dp(210), meterTop, w - dp(18), muteTop - dp(4));
-        drawPlayMeter(canvas, s, w);
+        float base = meterTop + dp(12);
+        String down = "↓ " + formatRate(s.pcNetDown);
+        String up = "↑ " + formatRate(s.pcNetUp);
+        String read = "读取  " + (Float.isNaN(s.pcDiskRead) ? "—" : formatRate(s.pcDiskRead));
+        String write = "写入  " + (Float.isNaN(s.pcDiskWrite) ? "—" : formatRate(s.pcDiskWrite));
+        float step = s.playMeter ? w * .191f : (w - dp(24)) / 4f;
+        float leftEdge = dp(18);
+        drawFooter(canvas, down, leftEdge, base, step - dp(6));
+        drawFooter(canvas, up, leftEdge + step, base, step - dp(6));
+        drawFooter(canvas, read, leftEdge + step * 2, base, step - dp(6));
+        drawFooter(canvas, write, leftEdge + step * 3, base, step - dp(6));
+        if (s.playMeter) {
+            drawFooter(canvas, "电平", w * .802f, base, w * .065f);
+            playRect.set(w * .87f, meterTop + dp(3), w - dp(18), muteTop - dp(6));
+            drawPlayMeter(canvas, s, w);
+        }
+    }
+
+    private void drawFooter(Canvas canvas, String line, float left, float base, float width) {
+        dim.setColor(colDim);
+        drawSmallLine(canvas, line, left, base, width);
+    }
+
+    private void drawSmallLine(Canvas canvas, String line, float left, float base, float width) {
+        fitText(dim, line, width, dp(11), dp(8));
+        canvas.drawText(clip(dim, line, width), left, base, dim);
+    }
+
+    private int cardTitleColor(int requested) {
+        // Older profiles persisted the light theme default even on dark cards.
+        if (!lightTheme && (requested == 0 || requested == 0xFF5A6B84 || requested == 0xFF8FA0BE)) {
+            return 0xFFECF3FF;
+        }
+        return requested == 0 ? colDim : requested;
+    }
+
+    private int cardDetailColor() {
+        return lightTheme ? colDim : 0xFFBACCE5;
     }
 
     /** 多盘卡片（大字指标选"多盘"）：每个盘一个独立格子、自带底栏进度条；
@@ -678,28 +797,27 @@ public class StatusHudView extends View {
             String title, int slot, HudStyle style) {
         float padX = dp(10);
         float innerW = Math.max(dp(24), cw - padX * 2);
-        int tc = style.titleColor(slot);
-        if (tc == 0) {
-            tc = colDim;
-        }
+        int tc = cardTitleColor(style.titleColor(slot));
         dim.setColor(tc);
-        float titleSize = fitText(dim, title, innerW, dp(13), dp(9));
+        float titleWidth = innerW - dp(28);
+        float titleSize = fitText(dim, title, titleWidth, dp(13), dp(9));
         dim.setTextSize(titleSize);
         dim.setColor(tc);
         float titleBase = y + dp(8) - dim.ascent();
-        canvas.drawText(title, x + padX, titleBase, dim);
+        canvas.drawText(clip(dim, title, titleWidth), x + padX, titleBase, dim);
 
         BridgeState st = BridgeService.STATE;
         boolean showUsed = st.diskShowUsed;
         dim.setTextSize(dp(10));
-        dim.setColor(colDim);
-        String mode = showUsed ? "占用" : "IO";
+        dim.setColor(cardDetailColor());
+        String mode = showUsed ? "占用" : "I/O";
         float modeW = dim.measureText(mode);
         canvas.drawText(mode, x + cw - padX - modeW, titleBase, dim);
 
         float listTop = titleBase + dim.descent() + dp(7);
         float listBottom = y + ch - dp(9);
-        if (!st.hasDiskRows()) {
+        java.util.List<BridgeState.DiskRow> rows = st.diskRows;
+        if (rows.isEmpty()) {
             dim.setColor(colDim);
             float hintSize = fitText(dim, "等待上位机数据", innerW, dp(12), dp(9));
             dim.setTextSize(hintSize);
@@ -707,7 +825,7 @@ public class StatusHudView extends View {
             canvas.drawText("等待上位机数据", x + padX, listTop - dim.ascent() + dp(2), dim);
             return;
         }
-        int n = Math.min(4, st.diskNames.size());
+        int n = rows.size();
         float cellGap = dp(4);
         float cellH = Math.max(dp(16), (listBottom - listTop - cellGap * (n - 1)) / n);
         float cellPad = dp(6);
@@ -715,18 +833,20 @@ public class StatusHudView extends View {
         for (int i = 0; i < n; i++) {
             float top = listTop + (cellH + cellGap) * i;
             float bottom = top + cellH;
-            // 格子底：用白色薄涂层让它比卡片更亮（不是压黑），文字颜色不受影响
-            cell.setColor(lightTheme ? 0x5CFFFFFF : 0x24FFFFFF);
+            // 深色盘符格沿用 v166 的合成色，外层卡片调亮时保持原有亮度。
+            cell.setColor(lightTheme ? 0x5CFFFFFF : 0xFF424E63);
             tmpRect.set(x + dp(4), top, x + cw - dp(4), bottom);
             canvas.drawRoundRect(tmpRect, dp(8), dp(8), cell);
 
-            float value = showUsed ? st.diskUsed[i] : st.diskIo[i];
-            int pct = value < 0 ? 0 : (int) Math.round(Math.min(100f, value));
-            int color = value < 0 ? colDim : style.paintValueColor(slot, pct);
+            BridgeState.DiskRow row = rows.get(i);
+            float value = showUsed ? row.used : row.io;
+            boolean known = Float.isFinite(value) && value >= 0;
+            int pct = known ? Math.round(Math.min(100f, value)) : 0;
+            int color = known ? style.paintValueColor(slot, pct) : colDim;
             float textArea = Math.max(dp(9), cellH - barH - dp(7));
             float nameSize = Math.min(dp(style.subSize(slot) + 3), textArea * 0.52f);
             float valSize = Math.min(dp(style.valueSize(slot) * 0.60f), textArea * 0.80f);
-            dim.setColor(colDim);
+            dim.setColor(cardDetailColor());
             dim.setTextSize(nameSize);
             text.setColor(color);
             text.setTextSize(valSize);
@@ -735,15 +855,15 @@ public class StatusHudView extends View {
             float baseline = top + dp(3) + (textArea - (above + below)) / 2f + above;
             float left = x + dp(4) + cellPad;
             float right = x + cw - dp(4) - cellPad;
-            canvas.drawText(st.diskNames.get(i), left, baseline, dim);
-            String label = value < 0 ? "--" : pct + "%";
+            canvas.drawText(row.name, left, baseline, dim);
+            String label = known ? pct + "%" : "--";
             canvas.drawText(label, right - text.measureText(label), baseline, text);
 
             float barTop = bottom - barH - dp(3);
             meterBg.setColor(lightTheme ? 0x12000000 : 0x2EFFFFFF);
             tmpRect.set(left, barTop, right, barTop + barH);
             canvas.drawRoundRect(tmpRect, barH / 2f, barH / 2f, meterBg);
-            if (value > 0) {
+            if (known && value > 0) {
                 meter.setColor(color);
                 tmpRect.set(left, barTop, left + Math.max(barH, (right - left) * pct / 100f), barTop + barH);
                 canvas.drawRoundRect(tmpRect, barH / 2f, barH / 2f, meter);
@@ -761,7 +881,21 @@ public class StatusHudView extends View {
             drawDiskRows(canvas, x, y, cw, ch, title, slot, style);
             return;
         }
+        BridgeState state = BridgeService.STATE;
+        boolean gpu = "gpu".equals(slotMetric);
+        if (gpu && "GPU".equals(title)) title = "显卡";
         String[] subs = style.displaySubs(slot);
+        String model = "";
+        if (gpu || "cpu".equals(slotMetric)) {
+            model = foot == null || foot.isEmpty() ? "—" : foot;
+            foot = "";
+        } else if ("ram".equals(slotMetric) && subs.length == 1 && "ramGB".equals(subs[0])) {
+            model = formatMetricValue(state, "ramGB");
+            subs = new String[0];
+        }
+        float modelH = model.isEmpty() ? 0 : dp(16);
+        boolean split = gpu && ch >= dp(148) && subs.length <= 2;
+        float vramH = split ? dp(43) : 0;
         float padX = dp(10);
         float innerW = Math.max(dp(24), cw - padX * 2);
         float titleSize = dp(13);
@@ -769,29 +903,43 @@ public class StatusHudView extends View {
         float subWant = dp(style.subSize(slot));
         boolean hasSub = subs.length > 0;
         boolean hasFoot = foot != null && !foot.isEmpty();
-        boolean showChart = style.chartOn(slot);
-        float barSpace = dp(16);
+        String chart = style.chartMetric(slot);
+        boolean showChart = style.chartOn(slot) && !chart.isEmpty();
+        boolean showBar = Float.isFinite(usage);
+        float barSpace = dp(showBar ? 16 : 8);
         float footSpace = hasFoot ? dp(16) : 0;
-        float chartMin = showChart ? dp(36) : 0;
-        float usableBottom = y + ch - barSpace - footSpace - (showChart ? chartMin + dp(4) : 0);
+        float chartMin = showChart ? dp(split ? 24 : 36) : 0;
+        float usableBottom = y + ch - barSpace - footSpace - vramH - (showChart ? chartMin + dp(4) : 0);
 
-        int titleColor = style.titleColor(slot);
-        dim.setColor(titleColor != 0 ? titleColor : colDim);
+        int titleColor = cardTitleColor(style.titleColor(slot));
+        dim.setColor(titleColor);
         titleSize = fitText(dim, title, innerW, titleSize, dp(9));
         float titleTop = y + dp(8);
         float titleBase = titleTop - dim.ascent();
 
         int valueColor = style.paintValueColor(slot, usage);
         text.setColor(valueColor);
-        valueWant = fitText(text, value, innerW, valueWant, dp(HudStyle.MIN_VALUE_SIZE));
-        float afterTitle = titleBase + dim.descent() + dp(4);
+        boolean wrap = "cpuN".equals(slotMetric) || "gpuN".equals(slotMetric) || "name".equals(slotMetric);
+        float minSize = dp(wrap ? 16 : HudStyle.MIN_VALUE_SIZE);
+        valueWant = fitText(text, value, innerW, valueWant, Math.min(valueWant, minSize));
+        String[] lines = wrap ? wrapModel(value, innerW) : null;
+        int extraLines = lines == null ? 0 : lines.length - 1;
+        float afterTitle = titleBase + dim.descent() + modelH + dp(4);
         float valueBase = afterTitle - text.ascent();
-        float valueBottom = valueBase + text.descent();
+        float valueBottom = valueBase + text.descent() + extraLines * text.getFontSpacing();
 
         if (hasSub) {
             dim.setColor(colDim);
             for (int i = 0; i < subs.length; i++) {
-                String line = formatMetricValue(BridgeService.STATE, subs[i]);
+                String line = formatMetricValue(state, subs[i]);
+                // Do not add labels to the original hardware readouts.
+                if (!HudStyle.DEFAULT_SUB_METRICS[slot].equals(subs[i])
+                        && !"disks".equals(subs[i]) && !"cpuN".equals(subs[i]) && !"gpuN".equals(subs[i])) {
+                    String labeled = HudStyle.metricLabel(subs[i]) + "  " + line;
+                    dim.setTextSize(dp(HudStyle.MIN_SUB_SIZE));
+                    if (dim.measureText(labeled) <= innerW) line = labeled;
+                }
+                subs[i] = line;
                 subWant = fitText(dim, line, innerW, subWant, dp(HudStyle.MIN_SUB_SIZE));
             }
         }
@@ -828,10 +976,10 @@ public class StatusHudView extends View {
             }
             dim.setTextSize(titleSize);
             titleBase = titleTop - dim.ascent();
-            afterTitle = titleBase + dim.descent() + dp(4);
+            afterTitle = titleBase + dim.descent() + modelH + dp(4);
             text.setTextSize(valueWant);
             valueBase = afterTitle - text.ascent();
-            valueBottom = valueBase + text.descent();
+            valueBottom = valueBase + text.descent() + extraLines * text.getFontSpacing();
             if (hasSub) {
                 dim.setTextSize(subWant);
                 float prev = valueBottom;
@@ -849,45 +997,99 @@ public class StatusHudView extends View {
         tmpRect.inset(1, 1);
         canvas.clipRect(tmpRect);
         tmpRect.set(x, y, x + cw, y + ch);
-        dim.setColor(titleColor != 0 ? titleColor : colDim);
+        dim.setColor(titleColor);
         dim.setTextSize(titleSize);
         canvas.drawText(clip(dim, title, innerW), x + padX, titleBase, dim);
+        if (!model.isEmpty()) {
+            dim.setColor(cardDetailColor());
+            drawSmallLine(canvas, model, x + padX, titleBase + modelH, innerW);
+        }
         text.setColor(valueColor);
         text.setTextSize(valueWant);
-        canvas.drawText(clip(text, value, innerW), x + padX, valueBase, text);
+        if (lines == null) {
+            canvas.drawText(clip(text, value, innerW), x + padX, valueBase, text);
+        } else {
+            for (int i = 0; i < lines.length; i++) {
+                canvas.drawText(clip(text, lines[i], innerW), x + padX, valueBase + i * text.getFontSpacing(), text);
+            }
+        }
         text.setColor(colText);
         if (hasSub) {
-            dim.setColor(colDim);
+            dim.setColor(cardDetailColor());
             dim.setTextSize(subWant);
             for (int i = 0; i < subs.length; i++) {
-                String line = formatMetricValue(BridgeService.STATE, subs[i]);
-                canvas.drawText(clip(dim, line, innerW), x + padX, subBases[i], dim);
+                canvas.drawText(clip(dim, subs[i], innerW), x + padX, subBases[i], dim);
             }
         }
         canvas.restore();
         dim.setColor(colDim);
 
         float barTop = y + ch - dp(14);
+        if (split) {
+            drawVram(canvas, state, x, subBottom, cw);
+            subBottom += vramH;
+        }
         float chartBottom = y + ch - barSpace - footSpace - dp(2);
         if (showChart) {
             float chartTop = subBottom + dp(6);
             if (chartBottom - chartTop >= dp(18)) {
                 drawSparkline(canvas, x + dp(10), chartTop, x + cw - dp(10), chartBottom,
-                        style.chartMetric(slot), valueColor);
+                        chart, valueColor);
             }
         }
         if (hasFoot) {
-            dim.setTextSize(dp(11));
-            dim.setColor(colDim);
+            fitText(dim, foot, innerW, dp(11), dp(8));
+            dim.setColor(cardDetailColor());
             canvas.drawText(clip(dim, foot, innerW), x + padX, y + ch - barSpace - dp(2), dim);
         }
 
+        if (!showBar) return;
         tmpRect.set(x + dp(10), barTop, x + cw - dp(10), barTop + dp(7));
         canvas.drawRoundRect(tmpRect, dp(4), dp(4), meterBg);
-        float fill = Float.isNaN(usage) ? 0.04f : Math.max(0.04f, Math.min(1f, usage / 100f));
+        if (!(usage > 0)) return;
+        float fill = Math.min(1f, usage / 100f);
         meter.setColor(valueColor);
         tmpRect.right = tmpRect.left + Math.max(dp(6), (cw - dp(20)) * fill);
         canvas.drawRoundRect(tmpRect, dp(4), dp(4), meter);
+    }
+
+    private String[] wrapModel(String value, float width) {
+        if (text.measureText(value) <= width) return null;
+        String[] lines = new String[3];
+        for (int i = 0; i < lines.length - 1; i++) {
+            int end = text.breakText(value, true, width, null);
+            if (end <= 0 || end >= value.length()) {
+                lines[i] = value;
+                return java.util.Arrays.copyOf(lines, i + 1);
+            }
+            int space = value.lastIndexOf(' ', end);
+            if (space > end / 2) end = space;
+            lines[i] = value.substring(0, end);
+            value = value.substring(end).trim();
+        }
+        lines[2] = value;
+        return lines;
+    }
+
+    private void drawVram(Canvas canvas, BridgeState s, float x, float y, float cw) {
+        float left = x + dp(10), right = x + cw - dp(10);
+        float width = right - left;
+        int color = lightTheme ? 0xFF365BBE : 0xFF93B6FF;
+        String label = "显存";
+        float baseline = y + dp(17);
+        dim.setColor(cardDetailColor());
+        dim.setTextSize(dp(12));
+        canvas.drawText(label, left, baseline, dim);
+        // Keep the value next to its label as the number of digits changes.
+        float pctX = left + dim.measureText(label) + dp(6);
+        String pct = formatPct(s.pcVram);
+        text.setColor(color);
+        fitText(text, pct, right - pctX, dp(13), dp(9));
+        canvas.drawText(pct, pctX, baseline, text);
+        text.setColor(colText);
+        String size = formatMetricValue(s, "vramGB");
+        fitText(dim, size, width, dp(11), dp(8));
+        canvas.drawText(clip(dim, size, width), left, y + dp(36), dim);
     }
 
     private void drawSparkline(Canvas canvas, float left, float top, float right, float bottom,
@@ -901,11 +1103,7 @@ public class StatusHudView extends View {
         sparkStroke.setColor(color);
         sparkFill.setColor((color & 0x00FFFFFF) | 0x33000000);
         int n = BridgeService.STATE.sparks.copy(metric, sparkBuf);
-        if (n < 2) {
-            float mid = (top + bottom) / 2f;
-            canvas.drawLine(left, mid, right, mid, sparkStroke);
-            return;
-        }
+        if (n < 2) return;
         float min = Float.POSITIVE_INFINITY;
         float max = Float.NEGATIVE_INFINITY;
         int valid = 0;
@@ -922,11 +1120,7 @@ public class StatusHudView extends View {
                 max = v;
             }
         }
-        if (valid < 2) {
-            float mid = (top + bottom) / 2f;
-            canvas.drawLine(left, mid, right, mid, sparkStroke);
-            return;
-        }
+        if (valid < 2) return;
         float lo;
         float hi;
         if (SparkHistory.percentScale(metric)) {
@@ -936,16 +1130,14 @@ public class StatusHudView extends View {
             lo = 0f;
             hi = Math.max(100f, max);
         } else {
-            float pad = Math.max(1f, (max - min) * 0.15f);
+            float pad = Math.max("plugToday".equals(metric) ? 0.01f : 1f, (max - min) * 0.15f);
             lo = min - pad;
             hi = max + pad;
             if (lo < 0f && min >= 0f) {
                 lo = 0f;
             }
         }
-        if (hi - lo < 1f) {
-            hi = lo + 1f;
-        }
+        if (hi <= lo) return;
         sparkPath.reset();
         sparkFillPath.reset();
         boolean started = false;
@@ -979,11 +1171,12 @@ public class StatusHudView extends View {
     }
 
     private void drawPlayMeter(Canvas canvas, BridgeState s, int w) {
+        if (!s.playMeter) return;
         canvas.drawRoundRect(playRect, dp(10), dp(10), meterBg);
         float play = Math.max(0f, Math.min(1f, s.playLevel * 2.4f));
         if (s.spkMuted) {
             meter.setColor(colPlayMute);
-            play = 0.04f;
+            play = 0f;
         } else if (play > 0.85f) {
             meter.setColor(0xFFFF5C7A);
         } else if (play > 0.55f) {
@@ -991,10 +1184,11 @@ public class StatusHudView extends View {
         } else {
             meter.setColor(0xFF6EA8FF);
         }
-        RectF playFill = new RectF(playRect.left + 4, playRect.top + 4,
-                playRect.left + 4 + Math.max(dp(8), (playRect.width() - 8) * Math.max(0.04f, play)),
-                playRect.bottom - 4);
-        canvas.drawRoundRect(playFill, dp(8), dp(8), meter);
+        if (play > 0) {
+            tmpRect.set(playRect.left + 3, playRect.top + 3,
+                    playRect.left + 3 + (playRect.width() - 6) * play, playRect.bottom - 3);
+            canvas.drawRoundRect(tmpRect, dp(8), dp(8), meter);
+        }
         if (!s.hasPcStats() && s.clientConnected) {
             dim.setTextSize(dp(13));
             canvas.drawText("扬声器", dp(32), playRect.bottom + dp(16), dim);
@@ -1047,11 +1241,21 @@ public class StatusHudView extends View {
         int action = event.getActionMasked();
         int w = getWidth();
         if (action == MotionEvent.ACTION_DOWN) {
-            if (BridgeService.STATE.screenMirror || BridgeService.STATE.toastOverlay) {
-                noteMirrorInteract();
-            } else if (BridgeService.STATE.autoHideMute) {
+            controlX = x;
+            controlY = y;
+            controlTap = true;
+            controlsAtDown = BridgeService.STATE.audioControls;
+            muteRevealTap = false;
+            clockTouch = !BridgeService.STATE.clientConnected;
+            clock.cancel();
+            if (clockTouch) {
+                if (!menu.blocksHud() && event.getPointerCount() == 1) clock.down(x, y);
+                invalidate();
+                menu.onDown(x, y, w, event);
+                return true;
+            }
+            if (controlsAtDown != 0 && BridgeService.STATE.autoHideMute) {
                 muteRevealTap = muteButtonsHidden();
-                noteMuteInteract();
             }
             menu.onDown(x, y, w, event);
             if (menu.blocksHud()) {
@@ -1071,7 +1275,11 @@ public class StatusHudView extends View {
             }
             return true;
         }
+        if (event.getPointerCount() != 1 || Math.abs(x - controlX) > dp(8)
+                || Math.abs(y - controlY) > dp(8)) controlTap = false;
+        if (action == MotionEvent.ACTION_POINTER_DOWN && clock.cancel()) invalidate();
         if (action == MotionEvent.ACTION_MOVE) {
+            if (clockTouch && clock.move(x, y)) invalidate();
             if (menu.onMove(x, y, w, event)) {
                 touchHandler.removeCallbacks(longPress);
                 pressSlot = -1;
@@ -1089,7 +1297,9 @@ public class StatusHudView extends View {
             return true;
         }
         if (action == MotionEvent.ACTION_CANCEL) {
+            controlTap = false;
             muteRevealTap = false;
+            if (clock.cancel()) invalidate();
             menu.onCancel();
             touchHandler.removeCallbacks(longPress);
             pressSlot = -1;
@@ -1102,7 +1312,12 @@ public class StatusHudView extends View {
         if (action == MotionEvent.ACTION_UP) {
             touchHandler.removeCallbacks(longPress);
             pressSlot = -1;
-            if (menu.onUp(x, y, w, event)) {
+            boolean menuTap = menu.onUp(x, y, w, event);
+            if (clockTouch && !menuTap && !menu.blocksHud() && event.getEventTime() - event.getDownTime() < 900) {
+                clock.up(getContext(), x, y);
+            }
+            if (clock.cancel() || clockTouch) invalidate();
+            if (menuTap || clockTouch || !BridgeService.STATE.clientConnected) {
                 muteRevealTap = false;
                 cancelPointer();
                 return true;
@@ -1130,6 +1345,8 @@ public class StatusHudView extends View {
             }
             if (BridgeService.STATE.screenMirror) {
                 tapSlot = -1;
+                if (controlTap && BridgeService.STATE.desktopFailed) BridgeService.retryDesktop();
+                else if (controlTap) noteMirrorInteract();
                 return true;
             }
             if (tapSlot >= 0) {
@@ -1147,18 +1364,22 @@ public class StatusHudView extends View {
                     return true;
                 }
             }
+            // A drawer drag cancels the press. Only a completed tap may show audio controls.
+            int controls = BridgeService.STATE.audioControls;
+            if (!controlTap || controls == 0 || controls != controlsAtDown) return true;
+            if (BridgeService.STATE.autoHideMute) noteMuteInteract();
             if (muteRevealTap) {
                 muteRevealTap = false;
                 return true;
             }
-            if (micMuteRect.contains(x, y)) {
+            if ((controls & 1) != 0 && micMuteRect.contains(x, y) && micMuteRect.contains(controlX, controlY)) {
                 if (listener != null) {
                     listener.onMicMuteTap();
                 }
                 invalidate();
                 return true;
             }
-            if (spkMuteRect.contains(x, y)) {
+            if ((controls & 2) != 0 && spkMuteRect.contains(x, y) && spkMuteRect.contains(controlX, controlY)) {
                 if (listener != null) {
                     listener.onSpkMuteTap();
                 }
@@ -1214,6 +1435,40 @@ public class StatusHudView extends View {
         if (metric == null || metric.isEmpty() || "none".equals(metric)) {
             return "";
         }
+        if ("cpuN".equals(metric)) return s.pcCpuName.isEmpty() ? "—" : s.pcCpuName;
+        if ("diskN".equals(metric)) return s.pcDiskName.isEmpty() ? "—" : s.pcDiskName;
+        if ("name".equals(metric)) return s.pcName.isEmpty() ? "—" : s.pcName;
+        if ("source".equals(metric)) return s.argus ? "Argus" : "Windows";
+        if ("up".equals(metric)) {
+            String up = formatUptime(s.pcUptime);
+            return up.isEmpty() ? "—" : up.substring("开机 ".length());
+        }
+        if ("plugToday".equals(metric) || "plugW".equals(metric)) {
+            BridgeState.PlugReading plug = s.plug;
+            if (plug == null) return "—";
+            if ("plugToday".equals(metric)) return plug.energyLabel;
+            String watts = plug.wattsAt(android.os.SystemClock.elapsedRealtime());
+            return "—".equals(watts) ? watts : watts + " W";
+        }
+        if ("vramGB".equals(metric)) {
+            return s.pcVramTotal > 0 && s.pcVramUsed >= 0
+                    ? String.format(java.util.Locale.US, "%.2f / %.2f GB",
+                            s.pcVramUsed / 1024f, s.pcVramTotal / 1024f) : "—";
+        }
+        if ("diskRead".equals(metric)) return formatRate(s.pcDiskRead);
+        if ("diskWrite".equals(metric)) return formatRate(s.pcDiskWrite);
+        if ("disks".equals(metric)) {
+            // Compact secondary metric. The main metric uses the four-row grid.
+            StringBuilder disks = new StringBuilder();
+            for (BridgeState.DiskRow row : s.diskRows) {
+                if (disks.length() > 0) disks.append("  ");
+                disks.append(row.name);
+                if (Float.isFinite(row.used) && row.used >= 0) {
+                    disks.append(Math.round(row.used)).append('%');
+                } else disks.append("—");
+            }
+            return disks.length() > 0 ? disks.toString() : "—";
+        }
         if ("cpuT".equals(metric)) {
             return formatTemp(s.pcCpuTemp);
         }
@@ -1221,10 +1476,8 @@ public class StatusHudView extends View {
             return formatTemp(s.pcGpuTemp);
         }
         if ("gpuW".equals(metric)) {
-            if (Float.isNaN(s.pcGpuWatts) || s.pcGpuWatts < 1f) {
-                return "--";
-            }
-            return Math.round(s.pcGpuWatts) + "W";
+            return Float.isFinite(s.pcGpuWatts) && s.pcGpuWatts >= 0
+                    ? Math.round(s.pcGpuWatts) + " W" : "—";
         }
         if ("netD".equals(metric)) {
             return formatRate(s.pcNetDown);
@@ -1233,13 +1486,13 @@ public class StatusHudView extends View {
             return formatRate(s.pcNetUp);
         }
         if ("ramGB".equals(metric)) {
-            if (s.pcRamTotal <= 0) {
+            if (!(s.pcRamTotal > 0 && s.pcRamUsed >= 0)) {
                 return "--";
             }
             return String.format("%.0f / %.0f GB", s.pcRamUsed, s.pcRamTotal);
         }
         if ("diskGB".equals(metric)) {
-            if (s.pcDiskTotal <= 0) {
+            if (!(s.pcDiskTotal > 0 && s.pcDiskUsed >= 0)) {
                 return "--";
             }
             return String.format("%.0f / %.0f GB", s.pcDiskUsed, s.pcDiskTotal);
@@ -1254,6 +1507,7 @@ public class StatusHudView extends View {
     }
 
     private static String formatMetricFoot(BridgeState s, String metric) {
+        if ("cpu".equals(metric)) return s.pcCpuName;
         if ("disk".equals(metric) && !Float.isNaN(s.pcDiskIo)) {
             return "IO " + Math.round(s.pcDiskIo) + "%";
         }
@@ -1273,7 +1527,7 @@ public class StatusHudView extends View {
         if ("gpuFan".equals(metric)) {
             return s.pcGpuFan;
         }
-        if ("vram".equals(metric)) {
+        if ("vram".equals(metric) || "vramGB".equals(metric)) {
             return s.pcVram;
         }
         if ("ram".equals(metric) || "ramGB".equals(metric)) {
@@ -1318,13 +1572,38 @@ public class StatusHudView extends View {
     }
 
     private static String formatRate(float bytesPerSec) {
+        if (!Float.isFinite(bytesPerSec) || bytesPerSec < 0) return "—";
         if (bytesPerSec < 1024f) {
             return Math.round(bytesPerSec) + " B/s";
         }
         if (bytesPerSec < 1024f * 1024f) {
             return String.format("%.1f KB/s", bytesPerSec / 1024f);
         }
+        if (bytesPerSec >= 1024f * 1024f * 1024f) {
+            return String.format("%.2f GB/s", bytesPerSec / (1024f * 1024f * 1024f));
+        }
         return String.format("%.2f MB/s", bytesPerSec / (1024f * 1024f));
+    }
+
+    /** Keep the live reading next to the clock. Drop the day total first on narrow displays. */
+    private float drawPlug(Canvas canvas, BridgeState.PlugReading plug, float clockLeft) {
+        String value = plug.wattsAt(android.os.SystemClock.elapsedRealtime());
+        String watts = "插座 " + value + " W";
+        text.setTextSize(dp(13));
+        float right = clockLeft - dp(14);
+        float left = right - text.measureText(watts);
+        if (left < dp(110)) {
+            watts = value + " W";
+            left = right - text.measureText(watts);
+            if (left < dp(110)) return clockLeft;
+        }
+        text.setColor("—".equals(value) ? colDim : lightTheme ? 0xFF006D55 : 0xFF6AE5BD);
+        canvas.drawText(watts, left, dp(27), text);
+        text.setColor(colText);
+        float dayLeft = left - dp(12) - dim.measureText(plug.today);
+        if (dayLeft < dp(110 + 12 + 46)) return left;
+        canvas.drawText(plug.today, dayLeft, dp(27), dim);
+        return dayLeft;
     }
 
     private float drawClock(Canvas canvas, int w, float baseline, int color, float size) {

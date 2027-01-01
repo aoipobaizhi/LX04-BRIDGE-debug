@@ -1,6 +1,7 @@
 """PySide6 QML shell: FluentWinUI3 style + HostApp bindings."""
 from __future__ import annotations
 
+import math
 import socket
 import threading
 from pathlib import Path
@@ -28,10 +29,12 @@ import hud_preview
 
 def _fmt_rate(n: float) -> str:
     n = float(n)
+    if n >= 1024**3:
+        return f"{n / 1024**3:.2f} GB/s"
     if n >= 1024 * 1024:
-        return f"{n / (1024 * 1024):.1f} MB/s"
+        return f"{n / (1024 * 1024):.2f} MB/s"
     if n >= 1024:
-        return f"{n / 1024:.0f} KB/s"
+        return f"{n / 1024:.1f} KB/s"
     return f"{n:.0f} B/s"
 
 
@@ -409,6 +412,49 @@ class HudEditor(QObject):
     def slotName(self, index: int) -> str:
         return hud_preview.DEFAULT_SLOTS[index][1]
 
+    @Property("QVariantList", constant=True)
+    def gallery(self):
+        # Keep the picker order independent from the protocol's fixed metric indexes.
+        order = ("cpu", "cpuT", "cpuN", "cores", "gpu", "gpuT", "gpuN", "gpuFan",
+                 "gpuW", "vram", "vramGB", "ram", "ramGB", "disk", "diskGB", "diskIo",
+                 "diskRead", "diskWrite", "diskN", "disks", "netD", "netU", "plugW",
+                 "plugToday", "up", "name", "source")
+        return [dict(key=key, label=hud_preview.metric_label(key)) for key in order]
+
+    @Slot(int, str)
+    def replaceCard(self, index, key):
+        if not self.session or not 0 <= index < 4 or key not in hud_preview.METRIC_LABEL:
+            return
+        pairs = dict(cpu="cpuT", cpuT="cpu", cpuN="cores", cores="cpu", gpu="gpuT",
+                     gpuT="gpu", gpuN="gpu", gpuFan="gpuT", gpuW="gpu", vram="vramGB",
+                     vramGB="vram", ram="ramGB", ramGB="ram", disk="diskGB", diskGB="disk",
+                     diskIo="diskN", diskN="diskGB", diskRead="diskWrite", diskWrite="diskRead",
+                     netD="netU", netU="netD", plugW="plugToday", plugToday="plugW",
+                     name="up", up="name", source="up")
+        card = self.session.state["cards"][index]
+        card.pop("single_disk_metric", None)
+        title = hud_preview.default_title_for(key, hud_preview.metric_label(key))
+        card.update(metric=key, title=title[:8], chart=hud_preview.is_chartable(key), chart_metric="")
+        hud_preview.store_sub_metrics(card, [pairs.get(key, hud_preview.NONE_METRIC)])
+        self.session.touch()
+        self._on_editor()
+
+    @Slot(int, int)
+    def swapCards(self, source: int, target: int) -> None:
+        if self.session:
+            self.session.swap_cards(source, target)
+            self._on_editor()
+
+    @Slot(int, result=bool)
+    def multiDisk(self, index: int) -> bool:
+        return self.session.state["cards"][index].get("metric") == "disks"
+
+    @Slot()
+    def saveNow(self) -> None:
+        if self.session:
+            self._save.stop()
+            self.session.flush_save()
+
     @Slot(int, result=str)
     def cardTitle(self, index: int) -> str:
         return str(self.session.state["cards"][index].get("title") or "")
@@ -557,7 +603,6 @@ class HudEditor(QObject):
         self._save.stop()
         if self.session is not None:
             hud_preview.close_session()
-            self.session = None
         self.closed.emit()
 
 
@@ -593,13 +638,16 @@ class HostBridge(QObject):
     toastMirrorChanged = Signal()
     xiaoaiYieldChanged = Signal()
     xiaoaiIdleChanged = Signal()
-    autostartChanged = Signal()
+    loginStateChanged = Signal()
     minimizeToTrayChanged = Signal()
     connectedChanged = Signal()
+    hudBackgroundChanged = Signal()
+    hudSyncChanged = Signal()
     diagChanged = Signal()
     screenChanged = Signal()
     muteChanged = Signal()
     statsChanged = Signal()
+    plugChanged = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -607,6 +655,9 @@ class HostBridge(QObject):
         self.engine = None
         self._hud_win = None
         self._hud_editor = None
+        self.connectedChanged.connect(self.hudBackgroundChanged.emit)
+        self.connectedChanged.connect(self.hudSyncChanged.emit)
+        self._hud_note = ""
         self._headline = "未连接"
         self._detail = "插入数据线后点刷新，再点连接。"
         self._pc_line = "电脑状态：连接音箱后显示在音箱屏幕上。"
@@ -630,7 +681,7 @@ class HostBridge(QObject):
         self._disk_index = 0
         self._disk_slot_indexes = [0, 0, 0]
         self._disk_slot_model = QStringListModel(self)
-        self._disk_slot_model.setStringList(["不使用"])
+        self._disk_slot_model.setStringList(["自动", "不使用"])
         self._monitor_index = 0
         self._quality_index = 0
         self._rotation_index = 0
@@ -638,8 +689,16 @@ class HostBridge(QObject):
         self._hifi = False
         self._after = False
         self._diag_scanned = False
+        self._login_state = {"mode": "unknown", "delay": 0}
         self._screen_state = None
         self._stat_cpu = ""
+        self._plug = {"enabled": False, "detail": "连接插座，在音箱详情页查看实时功率与今日用电。"}
+        self._stat_cpu_name = ""
+        self._stat_gpu_name = ""
+        self._stat_disk_read = ""
+        self._stat_disk_write = ""
+        self._vram = ""
+        self._vram_size = ""
         self._stat_cpu_temp = ""
         self._stat_gpu = ""
         self._stat_gpu_temp = ""
@@ -647,6 +706,11 @@ class HostBridge(QObject):
         self._stat_ram_sub = ""
         self._stat_disk = ""
         self._stat_disk_sub = ""
+        self._stat_disk_rows = []
+        self._stat_disk_io = ""
+        self._hud_values = {}
+        self._hud_history = {}
+        self._hud_time = None
         self._stat_net_up = ""
         self._stat_net_down = ""
 
@@ -670,7 +734,6 @@ class HostBridge(QObject):
         host.pc_stats_enabled._on_change = self.sync_toggles
         host.toast_mirror._on_change = self.sync_toggles
         host.xiaoai_yield._on_change = self.sync_toggles
-        host.autostart._on_change = self.sync_toggles
         host.minimize_to_tray._on_change = self.sync_toggles
         host.device_var._on_change = lambda: self._sync_combo("device")
         host.inject_var._on_change = lambda: self._sync_combo("inject")
@@ -745,7 +808,7 @@ class HostBridge(QObject):
             self._sync_combo(kind)
         if kind == "device":
             self.diagChanged.emit()
-        if kind == "disk":
+        if kind == "disk" and self.host is None:
             self._refresh_disk_slots(labels)
 
     def _combo(self, kind: str) -> tuple[list[str], str, Signal]:
@@ -774,6 +837,8 @@ class HostBridge(QObject):
             sig.emit()
         else:
             sig.emit()
+        if kind == "disk":
+            self._refresh_disk_slots(labels)
 
     def _set_combo_index(self, kind: str, index: int, command) -> None:
         labels, _current, sig = self._combo(kind)
@@ -812,7 +877,6 @@ class HostBridge(QObject):
         self.toastMirrorChanged.emit()
         self.xiaoaiYieldChanged.emit()
         self.xiaoaiIdleChanged.emit()
-        self.autostartChanged.emit()
         self.minimizeToTrayChanged.emit()
         self.gainPercentChanged.emit()
         self.connectedChanged.emit()
@@ -888,12 +952,15 @@ class HostBridge(QObject):
         state = (
             bool(host.connected),
             bool(host.mirror.running()),
+            bool(host._desktop), self.desktopRestoring, bool(host._viewing_desktop),
+            host.desktop_error, host.desktop_options,
             bool(host.toast.showing()),
             getattr(host, "_usb_link", None),
-            bool(host.hw.muted),
+            self.micMuted,
             bool(host.loopback.muted),
             host.client.video_sock is not None,
             host.client.toast_sock is not None,
+            self.videoMode, self.videoFormat,
         )
         if state == self._screen_state:
             return
@@ -902,11 +969,82 @@ class HostBridge(QObject):
         self.muteChanged.emit()
         self.diagChanged.emit()
 
+    @Property("QVariantMap", notify=plugChanged)
+    def plugState(self) -> dict:
+        return self._plug
+
+    def set_plug(self, fields: dict, status: str) -> None:
+        if fields:
+            watts = fields.get("plugW")
+            detail = f"当前 {watts:g} W" if watts is not None else "当前 — W"
+            if "plugToday" in fields:
+                detail += f"    今日 {fields['plugToday']:.2f} kWh"
+            if watts is None and status:
+                detail += "    " + status
+        else:
+            detail = "连接插座，在音箱详情页查看实时功率与今日用电。"
+        update = {"enabled": bool(fields), "detail": detail}
+        if update != self._plug:
+            self._plug = update
+            self.plugChanged.emit()
+
+    @Slot()
+    def setupPlug(self) -> None:
+        if self.host:
+            self.host._launch_plug(setup=True)
+
     def set_stats(self, snap: dict) -> None:
         def num(key):
             value = snap.get(key)
-            return value if isinstance(value, (int, float)) else None
+            return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
+        watts, day, age = num("plugW"), num("plugToday"), num("plugAge")
+        if age is None or age >= 30 or (watts is not None and watts > 10000):
+            watts = None
+        hours, minutes = divmod(int(num("up") or 0) // 60, 60)
+        uptime = f"{hours//24}天{hours%24}小时" if hours >= 24 else f"{hours}小时{minutes}分"
+        gpu_w, fan, cores = num("gpuW"), num("gpuFan"), num("cores")
+        if self._hud_values.get("diskN") != snap.get("diskN"):
+            for key in ("disk", "diskGB", "diskIo", "diskRead", "diskWrite"):
+                self._hud_history.pop(key, None)
+        self._hud_values = {
+            "gpuW": f"{gpu_w:.0f}W" if gpu_w is not None else "",
+            "gpuFan": f"{fan:.0f}%" if fan is not None else "",
+            "cores": f"{int(cores)} 核" if cores else "",
+            "diskN": str(snap.get("diskN") or ""),
+            "plugEnabled": bool(snap.get("plugEnabled")),
+            "plugW": (f"{watts:g} W" if watts == int(watts) else f"{watts:.1f} W")
+                     if watts is not None else "",
+            "plugToday": f"{day:.2f} kWh" if day is not None else "",
+            "up": uptime if num("up") else "",
+            "name": socket.gethostname() if snap else "",
+            "source": str(snap.get("source") or "Windows") if snap else "",
+        }
+        # Polling an already-rendered snapshot must not duplicate chart points.
+        if not snap:
+            self._hud_history.clear()
+            self._hud_time = None
+        elif not snap.get("now") or self._hud_time != snap["now"]:
+            self._hud_time = snap.get("now")
+            for key in hud_preview.CHART_METRICS:
+                metric = {"vramGB":"vram", "diskGB":"disk", "ramGB":"ram"}.get(key, key)
+                value = watts if key == "plugW" else num(metric)
+                if value is None:
+                    self._hud_history.pop(key, None)
+                else:
+                    history = self._hud_history.setdefault(key, [])
+                    history.append(value)
+                    del history[:-32]
+        self._stat_cpu_name = str(snap.get("cpuN") or "")
+        self._stat_gpu_name = str(snap.get("gpuN") or "")
+        usage, used, total = num("vram"), num("vramU"), num("vramT")
+        self._vram = f"{usage:.0f}%" if usage is not None else ""
+        self._vram_size = (f"{used/1024:.2f} / {total/1024:.2f} GB"
+                           if used is not None and total else "")
+        disk_write = num("diskWrite")
+        self._stat_disk_write = _fmt_rate(disk_write) if disk_write is not None else ""
+        disk_read = num("diskRead")
+        self._stat_disk_read = _fmt_rate(disk_read) if disk_read is not None else ""
         cpu = num("cpu")
         self._stat_cpu = f"{int(round(cpu))}%" if cpu is not None else ""
         cpu_t = num("cpuT")
@@ -921,11 +1059,15 @@ class HostBridge(QObject):
         self._stat_ram_sub = f"{ram_u:.1f} / {ram_t:.1f} GB" if ram_u is not None and ram_t is not None else ""
         disk = num("disk")
         self._stat_disk = f"{int(round(disk))}%" if disk is not None else ""
+        busy = num("diskIo")
+        self._stat_disk_io = f"{busy:.0f}%" if busy is not None and busy >= 0 else ""
+        self._stat_disk_rows = list(snap.get("disks") or [])[:4]
         disk_u, disk_t = num("diskU"), num("diskT")
         letter = str(snap.get("diskN") or "").strip()
         if disk_u is not None and disk_t is not None:
             prefix = (letter + "  ") if letter else ""
             self._stat_disk_sub = f"{prefix}{disk_u:.0f} / {disk_t:.0f} GB"
+            self._hud_values["diskGB"] = f"{disk_u:.0f} / {disk_t:.0f} GB"
         else:
             self._stat_disk_sub = letter
         net_u, net_d = num("netU"), num("netD")
@@ -937,7 +1079,7 @@ class HostBridge(QObject):
         host = self.host
         connected = bool(host and host.connected)
         if kind == "adb":
-            if host is None:
+            if host is None or self.transportIndex == 2:
                 return "off"
             if not host.adb:
                 return "error"
@@ -947,6 +1089,8 @@ class HostBridge(QObject):
         if kind == "usb":
             if not connected:
                 return "off"
+            if self.transportIndex != 0:
+                return "ok"
             link = getattr(host, "_usb_link", None)
             if link is False:
                 return "error"
@@ -1074,7 +1218,11 @@ class HostBridge(QObject):
 
     @Property(bool, notify=diskMultiChanged)
     def diskMulti(self) -> bool:
-        return bool(self.host.disk_multi.get()) if self.host else False
+        return bool(self.host.disk_multi.get()) if hasattr(self.host, "disk_multi") else False
+
+    @Property(bool, notify=diskMultiChanged)
+    def diskCardAvailable(self) -> bool:
+        return bool(getattr(self.host, "_disk_card_available", True))
 
     @Property(QObject, constant=True)
     def diskSlotModel(self):
@@ -1085,19 +1233,25 @@ class HostBridge(QObject):
         return list(self._disk_slot_indexes)
 
     def _disk_slot_names(self) -> list:
-        if not self.host:
+        if not hasattr(self.host, "extra_disks"):
             return ["", "", ""]
-        names = [str(x) for x in (self.host.extra_disks.get() or [])]
+        # Older versions saved a full, mutable volume label instead of a letter.
+        names = [str(x).strip()[:2].upper() for x in (self.host.extra_disks.get() or [])]
         return (names + ["", "", ""])[:3]
 
     def _refresh_disk_slots(self, labels) -> None:
-        """磁盘列表变化时同步"另外 3 个盘"的下拉（第 0 项 = 不使用）。"""
-        names = [str(x) for x in labels]
-        self._disk_slot_model.setStringList(["不使用"] + names)
-        indexes = []
-        for name in self._disk_slot_names():
-            indexes.append(names.index(name) + 1 if name in names else 0)
-        self._disk_slot_indexes = indexes
+        primary = labels[self._disk_index][:2].upper() if 0 <= self._disk_index < len(labels) else ""
+        saved = self._disk_slot_names()
+        letters = [x[:2].upper() for x in labels if x[:2].upper() != primary]
+        choices = ["自动", "不使用"] + letters
+        for name in saved:
+            if name.endswith(":") and name != primary and name not in letters:
+                letters.append(name)
+                choices.append(name + "（离线）")
+        if self._disk_slot_model.stringList() != choices:
+            self._disk_slot_model.setStringList(choices)
+        names = ["", "-"] + letters
+        self._disk_slot_indexes = [names.index(x) if x in names else 0 for x in saved]
         self.diskSlotIndexesChanged.emit()
 
     @Property(QObject, constant=True)
@@ -1209,7 +1363,7 @@ class HostBridge(QObject):
 
     @Property(bool, notify=uiHiddenChanged)
     def uiHidden(self) -> bool:
-        return bool(self.host.ui_hidden.get()) if self.host else False
+        return bool(self.host.ui_hidden.get()) if hasattr(self.host, "ui_hidden") else False
 
     @Property(bool, notify=pcStatsEnabledChanged)
     def pcStatsEnabled(self) -> bool:
@@ -1227,9 +1381,23 @@ class HostBridge(QObject):
     def xiaoaiIdle(self) -> bool:
         return bool(getattr(self.host, "_xiaoai_idle", False)) if self.host else False
 
-    @Property(bool, notify=autostartChanged)
-    def autostart(self) -> bool:
-        return bool(self.host.autostart.get()) if self.host else False
+    @Property("QVariantMap", notify=loginStateChanged)
+    def loginState(self):
+        return self._login_state
+
+    def set_login_state(self, state):
+        self._login_state = state
+        self.loginStateChanged.emit()
+
+    @Slot()
+    def refreshLogin(self):
+        if self.host:
+            self.host.login_startup()
+
+    @Slot(str, int)
+    def applyLogin(self, mode, delay):
+        if self.host:
+            self.host.login_startup(mode, delay)
 
     @Property(bool, notify=minimizeToTrayChanged)
     def minimizeToTray(self) -> bool:
@@ -1241,7 +1409,16 @@ class HostBridge(QObject):
 
     @Property(bool, notify=connectedChanged)
     def connecting(self) -> bool:
-        return bool(getattr(self.host, "_connecting", False))
+        return bool(getattr(self.host, "_connecting", False) or getattr(self.host, "_reviving", False))
+
+    @Property(bool, notify=connectedChanged)
+    def disconnecting(self) -> bool:
+        return bool(getattr(self.host, "_disconnecting", False))
+
+    @Property(bool, notify=connectedChanged)
+    def waitingToReconnect(self) -> bool:
+        return bool(getattr(self.host, "_session", False) and not self.connected
+                    and not self.connecting and not self.disconnecting)
 
     @Property(bool, notify=diagChanged)
     def hasDevice(self) -> bool:
@@ -1291,9 +1468,9 @@ class HostBridge(QObject):
             return "无法连接到 LX04。"
         if self._tone("usb") == "error":
             return "USB 数据通道已断开。"
-        if self._tone("hifi") == "warn":
+        if self.host and self.host.spk_enabled.get() and self._tone("hifi") == "warn":
             return "电脑声音无法发送到 LX04。"
-        if self._tone("vb") == "warn":
+        if self.host and self.host.mic_enabled.get() and self._tone("vb") == "warn":
             return "微信麦克风需要 VB-CABLE。"
         if self._tone("adb") == "error":
             return "没有找到内置 adb。"
@@ -1311,7 +1488,10 @@ class HostBridge(QObject):
 
     @Property(bool, notify=muteChanged)
     def micMuted(self) -> bool:
-        return bool(self.host.hw.muted) if self.host else False
+        if not self.host:
+            return False
+        status = self.host.client.status if self.host.connected else {}
+        return bool(status.get("micMuted", status.get("muted", self.host.hw.muted)))
 
     @Property(bool, notify=muteChanged)
     def spkMuted(self) -> bool:
@@ -1320,6 +1500,69 @@ class HostBridge(QObject):
     @Property(bool, notify=screenChanged)
     def mirrorRunning(self) -> bool:
         return bool(self.host and self.host.mirror.running())
+
+    @Property(int, notify=screenChanged)
+    def videoMode(self):
+        from screen_mirror import VIDEO_MODES
+        mode = getattr(self.host, "video_mode", "auto")
+        return VIDEO_MODES.index(mode) if mode in VIDEO_MODES else 0
+
+    @Property(str, notify=screenChanged)
+    def videoFormat(self):
+        if not self.host or not self.host.mirror.running():
+            return "投屏后显示实际编码、收帧速率和回执耗时"
+        from screen_mirror import VIDEO_NAMES
+        status = self.host.client.status
+        fmt = status.get("videoCodec", 1 if status.get("avcPlaying") else 0)
+        if type(fmt) is not int or fmt not in (1, 2, 3):
+            if self.host.mirror.video_format and self.host.mirror.video_format():
+                return "正在等待音箱解码…"
+            text = "当前使用 JPEG" if self.videoMode == 4 else "当前使用 JPEG 兼容模式"
+        else:
+            text = "当前使用 " + VIDEO_NAMES[fmt] + (" · CPU" if fmt == 3 else " · NVENC")
+            ms = status.get("videoWaitMs", -1)
+            if type(ms) is int and 0 <= ms <= 2500:
+                text += f"    解码等待 {ms} ms"
+        delivery = self.host.mirror.delivery_stats()
+        if delivery:
+            fps, mean, peak = delivery
+            text += f"\n音箱收帧 {fps} 帧/秒    回执平均 {mean} ms，最慢 {peak} ms"
+        return text
+
+    @Slot(int)
+    def setVideoMode(self, index):
+        from screen_mirror import VIDEO_MODES
+        if self.host and 0 <= index < len(VIDEO_MODES):
+            self.host.video_mode = VIDEO_MODES[index]
+            self.host.mirror.blocked_codecs = 0
+            self.host.mirror._activity.set()
+            self.host._save_routes()
+            self.sync_screen()
+
+    @Property("QVariantMap", notify=screenChanged)
+    def desktopOptions(self):
+        return self.host.desktop_options if self.host else {}
+
+    @Slot(str, str)
+    def changeDesktop(self, field, value):
+        if self.connected and not self.desktopRestoring and field in ("size", "scale"):
+            self.host.change_desktop(field, value)
+
+    @Property(bool, notify=screenChanged)
+    def desktopRestoring(self) -> bool:
+        return bool(getattr(self.host, "_desktop_restoring", False))
+
+    @Property(bool, notify=screenChanged)
+    def extendedDesktop(self) -> bool:
+        return self.desktopRestoring or bool(self.host and self.host._desktop)
+
+    @Property(bool, notify=screenChanged)
+    def viewingDesktop(self) -> bool:
+        return self.connected and bool(self.host._viewing_desktop)
+
+    @Property(str, notify=screenChanged)
+    def desktopError(self) -> str:
+        return self.host.desktop_error if self.host else ""
 
     @Property(bool, notify=screenChanged)
     def toastShowing(self) -> bool:
@@ -1330,8 +1573,18 @@ class HostBridge(QObject):
         host = self.host
         if host is None:
             return "—"
+        if self.desktopRestoring:
+            return "正在恢复扩展屏"
+        if not host.connected:
+            if host.desktop_error:
+                return "扩展屏异常"
+            return "扩展屏已保留" if self.extendedDesktop else "—"
         if host.toast.showing():
             return "系统弹窗"
+        if host._viewing_desktop:
+            if host.desktop_error:
+                return "扩展屏异常"
+            return "扩展屏使用中" if host.mirror.running() else "等待扩展屏"
         if host.mirror.running():
             return "屏幕镜像"
         if host.pc_stats_enabled.get():
@@ -1381,14 +1634,24 @@ class HostBridge(QObject):
     @Property("QVariantMap", notify=statsChanged)
     def hudSamples(self) -> dict:
         return {
+            **self._hud_values,
+            "history": self._hud_history,
             "cpu": self._stat_cpu,
+            "cpuN": self._stat_cpu_name,
+            "gpuN": self._stat_gpu_name,
+            "diskRead": self._stat_disk_read,
+            "diskWrite": self._stat_disk_write,
+            "vram": self._vram,
+            "vramSize": self._vram_size,
+            "vramGB": self._vram_size,
             "cpuT": self._stat_cpu_temp,
             "gpu": self._stat_gpu,
             "gpuT": self._stat_gpu_temp,
             "ram": self._stat_ram,
             "ramGB": self._stat_ram_sub,
             "disk": self._stat_disk,
-            "diskGB": self._stat_disk_sub,
+            "diskIo": self._stat_disk_io,
+            "disks": self._stat_disk_rows,
             "netD": self._stat_net_down,
             "netU": self._stat_net_up,
         }
@@ -1456,8 +1719,25 @@ class HostBridge(QObject):
 
     @Slot(bool)
     def setMirrorEnabled(self, on: bool) -> None:
-        self.host._apply_mirror_request(bool(on))
-        self.sync_screen()
+        self.host.request_display("mirror" if on else "status")
+
+    @Slot(bool)
+    def setExtendedDesktop(self, on: bool) -> None:
+        if self.connected and not self.desktopRestoring:
+            self.host.request_display("extended" if on else "status")
+
+    @Slot()
+    def closeExtendedDesktop(self) -> None:
+        if not self.host:
+            return
+        if self.connected:
+            self.setPcStatsEnabled(True)
+        self.host.request_display("close_extended")
+
+    @Slot()
+    def showStats(self) -> None:
+        self.setPcStatsEnabled(True)
+        self.host.request_display("status")
 
     @Slot()
     def installVb(self) -> None:
@@ -1493,7 +1773,8 @@ class HostBridge(QObject):
         self._hud_editor = HudEditor(on_change=on_change, light=light)
         self.engine.rootContext().setContextProperty("hud", self._hud_editor)
         qml = qml_dir() / "HudPreview.qml"
-        comp = QQmlComponent(self.engine, QUrl.fromLocalFile(str(qml)))
+        # Keep the component alive for the lifetime of its top-level Window.
+        self._hud_component = comp = QQmlComponent(self.engine, QUrl.fromLocalFile(str(qml)))
         if comp.status() != QQmlComponent.Status.Ready:
             print(comp.errorString())
             return
@@ -1505,17 +1786,66 @@ class HostBridge(QObject):
         ico = assets_dir() / "app-icon.ico"
         if ico.is_file():
             win.setIcon(QIcon(str(ico)))
+        from PySide6.QtQml import QQmlEngine
+        QQmlEngine.setObjectOwnership(win, QQmlEngine.ObjectOwnership.CppOwnership)
+        self._hud_editor.setParent(win)
         self._hud_win = win
         self._hud_editor.closed.connect(self._hud_closed)
         win.show()
 
     def _hud_closed(self, *_args) -> None:
+        if self._hud_win is not None:
+            self._hud_win.deleteLater()
         self._hud_win = None
         self._hud_editor = None
+        self._hud_component = None
+
+    @Slot()
+    def refreshScreenSources(self):
+        if self.host:
+            self.host.refresh_screen_sources()
+
+    @Property(str, notify=hudSyncChanged)
+    def hudSyncNote(self):
+        if not self.connected:
+            return "未连接，卡片修改保存在电脑上。"
+        return self._hud_note or "编辑时自动同步，点击应用可在音箱查看。"
+
+    def hud_note(self, message):
+        self._hud_note = message
+        self.hudSyncChanged.emit()
+
+    @Slot()
+    def applyHud(self):
+        if self.connected:
+            self.host.apply_hud()
+            self.showStats()
+
+    @Property("QVariantMap", notify=hudBackgroundChanged)
+    def hudBackground(self) -> dict:
+        host = self.host
+        generation = getattr(getattr(host, "client", None), "generation", None)
+        if not self.connected or generation != getattr(host, "_hud_bg_generation", -1):
+            return dict(sel=-1, used=[False] * 3, alpha=100, ready=False, busy=False,
+                        note="正在读取音箱背景…" if self.connected else "连接音箱后可设置状态页背景。")
+        state = host._hud_bg
+        return dict(sel=state["sel"], used=list(state["used"]), alpha=state["alpha"],
+                    ready=True, busy=host._hud_bg_pending is not None, note=host._hud_bg_note)
+
+    @Slot(int)
+    def selectHudBackground(self, slot: int) -> None:
+        if self.connected:
+            self.host._change_hud_bg("select", slot)
+
+    @Slot(int)
+    def setHudOpacity(self, alpha: int) -> None:
+        if self.connected:
+            self.host._change_hud_bg("alpha", alpha)
 
     @Slot()
     def uploadHudBg(self) -> None:
-        self.host._upload_hud_bg()
+        if self.connected:
+            self.host._upload_hud_bg()
 
     @Slot()
     def afterburner(self) -> None:
@@ -1536,6 +1866,13 @@ class HostBridge(QObject):
 
     @Slot(int)
     def setDiskIndex(self, index: int) -> None:
+        labels = self.diskModel.stringList()
+        if 0 <= index < len(labels) and 0 <= self._disk_index < len(labels):
+            names = self._disk_slot_names()
+            chosen = labels[index][:2].upper()
+            if chosen in names:
+                names[names.index(chosen)] = labels[self._disk_index][:2].upper()
+                self.host.extra_disks.set(names)
         self._set_combo_index("disk", index, self.host._on_disk_change)
 
     @Slot(int)
@@ -1553,6 +1890,7 @@ class HostBridge(QObject):
         self.host.transport.set({1: "wifiadb", 2: "wifi"}.get(int(index), "usb"))
         self.host._save_routes()
         self.transportChanged.emit()
+        self.diagChanged.emit()
         self.refresh_diag()
 
     @Slot()
@@ -1740,6 +2078,7 @@ class HostBridge(QObject):
     @Slot(bool)
     def setLightTheme(self, on: bool) -> None:
         self.host.light_theme.set(bool(on))
+        hud_preview.set_light(bool(on))
         self.host._on_light_theme_change()
 
     @Slot(bool)
@@ -1754,16 +2093,8 @@ class HostBridge(QObject):
 
     @Slot(bool)
     def setDiskMulti(self, on: bool) -> None:
-        if not self.host:
-            return
-        self.host.disk_multi.set(bool(on))
-        self.diskMultiChanged.emit()
-        try:
-            self.host._save_routes()
-        except Exception:
-            pass
-        if self.host.connected:
-            self.host._spawn_stats(force=True)
+        if self.host:
+            self.host.set_disk_multi(bool(on))
 
     @Slot(int, int)
     def setDiskSlotIndex(self, slot: int, index: int) -> None:
@@ -1773,16 +2104,15 @@ class HostBridge(QObject):
         if not (0 <= index < len(labels)):
             return
         names = self._disk_slot_names()
-        names[slot] = labels[index] if index > 0 else ""
+        value = ("", "-")[index] if index < 2 else labels[index][:2]
+        if names[slot] == value:
+            return
+        if index >= 2 and value in names:
+            names[names.index(value)] = names[slot]
+        names[slot] = value
         self.host.extra_disks.set(names)
-        self._disk_slot_indexes[slot] = index
-        self.diskSlotIndexesChanged.emit()
-        try:
-            self.host._save_routes()
-        except Exception:
-            pass
-        if self.host.connected:
-            self.host._spawn_stats(force=True)
+        self._refresh_disk_slots(self.diskModel.stringList())
+        self.host._on_disk_change()
 
     @Slot(bool)
     def setToastMirror(self, on: bool) -> None:
@@ -1793,11 +2123,6 @@ class HostBridge(QObject):
     def setXiaoaiYield(self, on: bool) -> None:
         self.host.xiaoai_yield.set(bool(on))
         self.host._on_xiaoai_yield_change()
-
-    @Slot(bool)
-    def setAutostart(self, on: bool) -> None:
-        self.host.autostart.set(bool(on))
-        self.host._on_autostart_change()
 
     @Slot(bool)
     def setMinimizeToTray(self, on: bool) -> None:

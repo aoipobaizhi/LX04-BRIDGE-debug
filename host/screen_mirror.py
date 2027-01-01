@@ -1,4 +1,4 @@
-"""Capture a chosen Windows monitor as 800x480 JPEG for the LX04 screen."""
+"""Stream a selected Windows monitor to the LX04 at 800x480."""
 from __future__ import annotations
 
 import ctypes
@@ -18,7 +18,12 @@ JPEG_QUALITY_SMALL = 5
 MAX_JPEG = 20 * 1024
 TARGET_W = 800
 TARGET_H = 480
-FRAME_INTERVAL = 0.04
+FRAME_INTERVAL = 1 / 57
+IDLE_INTERVAL = 1 / 20
+# CPython 3.12's Windows monotonic() clock can advance in 15.6 ms
+# increments. Use the same high-resolution clock for frame pacing and ACKs.
+_clock = time.perf_counter
+KEEPALIVE = 0.45
 MONITOR_REFRESH = 2.0
 GRABBER_REOPEN_FRAMES = 400
 
@@ -33,13 +38,39 @@ class QualityPreset:
 
 
 QUALITY_PRESETS = (
-    QualityPreset("流畅", 8, 5, 20 * 1024, 0.28),
-    QualityPreset("清晰", 18, 12, 36 * 1024, 0.30),
-    QualityPreset("高清", 36, 24, 56 * 1024, 0.35),
-    QualityPreset("最高", 58, 40, 96 * 1024, 0.45),
+    QualityPreset("流畅", 30, 20, 32 * 1024, 0.28),
+    QualityPreset("清晰", 55, 38, 56 * 1024, 0.30),
+    QualityPreset("高清", 72, 54, 88 * 1024, 0.35),
+    QualityPreset("最高", 88, 70, 144 * 1024, 0.45),
 )
 QUALITY_KEYS = [item.key for item in QUALITY_PRESETS]
 DEFAULT_QUALITY = "清晰"
+VIDEO_MODES = ("auto", "hevc", "vp8", "avc", "jpeg")
+VIDEO_NAMES = ("JPEG", "H.264", "H.265", "VP8")
+VIDEO_SOURCE = 0x40
+VIDEO_EXTENDED = 0x20
+
+
+def choose_codec(mode, hello, status, blocked=0):
+    """0 JPEG, 1 AVC, 2 HEVC, 3 VP8. New codecs require explicit peer support."""
+    if mode == "jpeg":
+        return 0
+    if hello.get("videoV2") is True:
+        ready = status.get("videoReady", 0)
+        if type(ready) is not int or not 0 <= ready <= 14:
+            return 0
+    else:
+        ready = 2 if hello.get("avcStream") is True and status.get("avcReady") is True else 0
+    order = {"avc":(1,), "vp8":(3,2,1)}.get(mode, (2,1))
+    return next((fmt for fmt in order if ready & ~blocked & (1 << fmt)), 0)
+
+
+def _next_capture_at(previous_due, started, interval):
+    # Small scheduler overshoots must not accumulate on every frame. After
+    # a stall or idle period restart from now instead of sending a burst.
+    if 0 <= started - previous_due <= min(0.002, interval * 0.12):
+        return previous_due + interval
+    return started + interval
 
 
 def pick_quality(name: str) -> QualityPreset:
@@ -407,6 +438,13 @@ def pick_monitor(monitors: list[Monitor], saved_key: str = "") -> Monitor | None
     return monitors[0]
 
 
+def _capture_target(monitors, key, extended):
+    if extended:
+        # Never substitute the primary desktop when a virtual monitor disappears.
+        return next((m for m in monitors if m.key == key and not m.primary), None)
+    return pick_monitor(monitors, key)
+
+
 def capture_jpeg(monitor: Monitor, quality: int = JPEG_QUALITY) -> bytes:
     grabber = _Grabber()
     try:
@@ -442,10 +480,36 @@ class ICONINFO(ctypes.Structure):
     ]
 
 
+def _cursor_shapes():
+    user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.LoadCursorW.restype = wintypes.HANDLE
+    ids = {32513: "text", 32514: "wait", 32515: "cross", 32642: "nwse",
+           32643: "nesw", 32644: "ew", 32645: "ns", 32646: "move",
+           32648: "no", 32649: "hand"}
+    return {user32.LoadCursorW(None, i): kind for i, kind in ids.items()}
+
+
+def _pointer(monitor, info, shapes):
+    if monitor is None or info.flags != 1 or not info.hCursor:
+        return (-1, -1, "")
+    x = info.ptScreenPos.x - monitor.left
+    y = info.ptScreenPos.y - monitor.top
+    if not (0 <= x < monitor.width and 0 <= y < monitor.height):
+        return (-1, -1, "")
+    left, top, w, h = letterbox(monitor.width, monitor.height)
+    return (left + x * w // monitor.width, top + y * h // monitor.height,
+            shapes.get(info.hCursor, "arrow"))
+
+
+def _read_cursor(info):
+    # GetCursorInfo can zero cbSize on return. Always set it before the call.
+    info.cbSize = ctypes.sizeof(info)
+    return user32.GetCursorInfo(ctypes.byref(info))
+
+
 def _draw_cursor(hdc, monitor: Monitor, dest: tuple[int, int, int, int]) -> None:
     info = CURSORINFO()
-    info.cbSize = ctypes.sizeof(CURSORINFO)
-    if not user32.GetCursorInfo(ctypes.byref(info)) or info.flags != 1 or not info.hCursor:
+    if not _read_cursor(info) or info.flags != 1 or not info.hCursor:
         return
     dest_x, dest_y, dest_w, dest_h = dest
     hot_x = hot_y = 0
@@ -466,7 +530,8 @@ def _draw_cursor(hdc, monitor: Monitor, dest: tuple[int, int, int, int]) -> None
 
 
 class _Grabber:
-    def __init__(self) -> None:
+    def __init__(self, separate_cursor=False) -> None:
+        self.separate_cursor = separate_cursor
         self.src_dc = None
         self.dst_dc = None
         self.bmp = None
@@ -476,6 +541,7 @@ class _Grabber:
         self.frames = 0
         self._dxgi = None
         self._dxgi_skip = 0
+        self._gdi_only_key = None
 
     def open(self) -> None:
         _ensure_gdiplus()
@@ -499,7 +565,9 @@ class _Grabber:
         if not self.dst_dc or self.frames >= GRABBER_REOPEN_FRAMES:
             self._close_gdi()
             self.open()
-        if self._blit_dxgi(monitor):
+        # DXGI can include the hardware pointer in the desktop bitmap. GDI
+        # captures just the desktop when the peer draws its own pointer.
+        if not self.separate_cursor and self._blit_dxgi(monitor):
             return self._finish(quality, max_jpeg, quality_small)
         return self.grab_region(
             monitor.left, monitor.top, monitor.width, monitor.height,
@@ -537,11 +605,16 @@ class _Grabber:
             )
         if not ok:
             raise RuntimeError("截取屏幕失败")
+        if not self.separate_cursor:
+            _draw_cursor(self.dst_dc, Monitor("", 0, left, top, width, height, False),
+                         (dest_x, dest_y, dest_w, dest_h))
         return self._finish(quality, max_jpeg, quality_small)
 
     def _blit_dxgi(self, monitor: Monitor) -> bool:
         import dxgi_grab
 
+        if self._gdi_only_key == monitor.key:
+            return False
         if self._dxgi_skip > 0:
             self._dxgi_skip -= 1
             return False
@@ -560,6 +633,11 @@ class _Grabber:
                 return False
             _draw_cursor(self.dst_dc, monitor, box)
             return True
+        except dxgi_grab.UnsupportedFormat:
+            self._gdi_only_key = monitor.key
+            self._dxgi.close()
+            self._dxgi = None
+            return False
         except dxgi_grab.AccessLost:
             if self._dxgi is not None:
                 self._dxgi.close()
@@ -806,21 +884,65 @@ def _gpimage_to_jpeg(image, quality: int, stream) -> bytes:
     return data
 
 
+class _DeliveryMeter:
+    """Summarize completed video ACKs, not decoded or displayed frames."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.started = self.last = None
+        self.samples = []
+        self.result = None
+
+    def record(self, now, seconds):
+        if self.last is None or now - self.last > 0.7:
+            self.reset()
+            self.started = self.last = now
+            return
+        self.last = now
+        self.samples.append(seconds * 1000)
+        elapsed = now - self.started
+        if elapsed < 2.:
+            return
+        count = len(self.samples)
+        # Do not report deliberately sparse keepalives as poor performance.
+        if count >= 14:
+            self.result = (round(count / elapsed), round(sum(self.samples) / count),
+                           round(max(self.samples)))
+        else:
+            self.result = None
+        self.started = now
+        self.samples.clear()
+
+    def read(self, now):
+        return self.result if self.last is not None and now - self.last <= .7 else None
+
+
 class ScreenSender:
+    """Keep one replaceable image and a bounded window of transmitted frames."""
     def __init__(self, send_jpeg) -> None:
         self._send_jpeg = send_jpeg
-        self._alive = False
-        self._capture_thread: threading.Thread | None = None
-        self._send_thread: threading.Thread | None = None
-        self._slot = threading.Lock()
-        self._latest: bytes | None = None
-        self._latest_at = 0.0
-        self._new_frame = threading.Event()
-        self._ack = threading.Event()
-        self._need = threading.Event()
+        self.send_cursor = None
+        self.cursor_art = False
+        self.motion_link = None
+        self.video_format = None
+        self.tag_source = False
+        self.blocked_codecs = 0
+        self._stop = threading.Event()
+        self._stop.set()
+        self._threads = []
+        self._wake = threading.Condition()
+        self._activity = threading.Event()
+        self._cursor_changed_at = 0.
+        self._latest = None
+        self._pending = {}
+        self._delivery = _DeliveryMeter()
+        self._delivery_mode = None
+        self._seq = 0
         self._preset = pick_quality(DEFAULT_QUALITY)
         self._send_s = FRAME_INTERVAL
         self._paused = False
+        self._target = None
         self.monitor_key = ""
         self.title = ""
         self.error = ""
@@ -830,15 +952,20 @@ class ScreenSender:
         self._preset = pick_quality(name)
         return self._preset
 
+    def note_input(self) -> None:
+        # Touch can change the content without moving a hardware pointer.
+        self._cursor_changed_at = _clock()
+        self._activity.set()
+
     def quality_key(self) -> str:
         return self._preset.key
 
     def running(self) -> bool:
-        return self._alive
+        return not self._stop.is_set()
 
-    def start(self, monitor_key: str) -> Monitor | None:
+    def start(self, monitor_key: str, *, extended: bool = False) -> Monitor | None:
         self.stop()
-        chosen = pick_monitor(list_monitors(), monitor_key)
+        chosen = _capture_target(list_monitors(), monitor_key, extended)
         if chosen is None:
             self.error = "没有可用的显示器"
             return None
@@ -847,165 +974,338 @@ class ScreenSender:
         self.error = ""
         self.frames = 0
         self._send_s = FRAME_INTERVAL
-        with self._slot:
-            self._latest = None
-            self._latest_at = 0.0
-        self._new_frame.clear()
-        self._ack.clear()
-        self._need.clear()
         self._paused = False
-        self._alive = True
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop, args=(chosen.key,), daemon=True, name="lx04-mirror-cap"
-        )
-        self._send_thread = threading.Thread(
-            target=self._send_loop, daemon=True, name="lx04-mirror-send"
-        )
-        self._capture_thread.start()
-        self._send_thread.start()
+        self._target = chosen
+        self.blocked_codecs = 0
+        self._activity.clear()
+        self._cursor_changed_at = 0.
+        self._stop = stop = threading.Event()
+        cursor = self.send_cursor
+        # Freeze the negotiated source on this worker, including frames still
+        # being encoded when the next display starts.
+        source = (VIDEO_SOURCE | (VIDEO_EXTENDED if extended else 0)) if self.tag_source else 0
+        self._threads = [
+            threading.Thread(target=self._capture_loop, args=(stop, chosen.key, extended, cursor is not None),
+                             daemon=True, name="lx04-mirror-cap"),
+            threading.Thread(target=self._send_loop, args=(stop, source), daemon=True, name="lx04-mirror-send"),
+        ]
+        if cursor is not None:
+            self._threads.append(threading.Thread(target=self._cursor_loop, args=(stop, cursor, extended),
+                                                  daemon=True, name="lx04-cursor"))
+        for thread in self._threads:
+            thread.start()
         return chosen
 
     def stop(self) -> None:
-        self._alive = False
-        self._ack.set()
-        self._new_frame.set()
-        self._need.set()
-        threads = [self._capture_thread, self._send_thread]
-        self._capture_thread = None
-        self._send_thread = None
-        with self._slot:
-            self._latest = None
-        for thread in threads:
-            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=1.0)
+        with self._wake:
+            self._stop.set()
+            self._activity.set()
+            self._latest = self._target = None
+            self._pending.clear()
+            self._delivery.reset()
+            self._delivery_mode = None
+            self._wake.notify_all()
+        for thread in self._threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=0.35)
+        self._threads = []
 
     def pause(self) -> None:
-        self._paused = True
-        self._ack.set()
-        self._need.set()
-        self._new_frame.set()
+        with self._wake:
+            self._paused = True
+            self._latest = None
+            self._delivery.reset()
+            self._wake.notify_all()
 
     def resume(self) -> None:
-        with self._slot:
-            self._latest = None
-        self._new_frame.clear()
-        self._paused = False
+        with self._wake:
+            self._paused = False
+            self._wake.notify_all()
 
-    def note_ack(self) -> None:
-        self._ack.set()
+    def note_ack(self, seq: int) -> None:
+        with self._wake:
+            sent = self._pending.pop(seq, None)
+            if sent is not None:
+                now = _clock()
+                rtt = now - sent
+                self._send_s = self._send_s * 0.8 + rtt * 0.2
+                if not self._paused:
+                    self._delivery.record(now, rtt)
+                self._wake.notify()
 
-    def _put(self, jpeg: bytes) -> None:
-        with self._slot:
-            self._latest = jpeg
-            self._latest_at = time.monotonic()
-        self._new_frame.set()
+    def delivery_stats(self):
+        with self._wake:
+            return self._delivery.read(_clock())
 
-    def _take(self) -> tuple[bytes | None, float]:
-        with self._slot:
-            jpeg = self._latest
-            at = self._latest_at
-            self._latest = None
-            return jpeg, at
+    def _cursor_loop(self, stop, send, extended):
+        link = None
+        if self.motion_link:
+            from cursor_sprite import MotionLink
+            link = MotionLink(*self.motion_link)
+        try:
+            self._sample_cursor(stop, send, extended, link)
+        finally:
+            if link:
+                link.close()
 
-    def _capture_loop(self, key: str) -> None:
+    def _sample_cursor(self, stop, send, extended, link):
+        _thread_dpi()
+        shapes = _cursor_shapes()
+        cache = None
+        if self.cursor_art:
+            from cursor_sprite import CursorCache
+            cache = CursorCache()
+        info = CURSORINFO()
+        previous, refresh = None, 0.
+        settle = None
+        while not stop.is_set():
+            now = _clock()
+            current = (-1, -1, "")
+            if not self._paused and _read_cursor(info):
+                current = _pointer(self._target, info, shapes)
+            handle = info.hCursor if current[2] else None
+            key = (current, handle)
+            changed = key != previous
+            if changed and current[2]:
+                self.note_input()
+            if changed or (current[2] and (now >= refresh or (settle and now >= settle))):
+                extra = {}
+                if cache and handle:
+                    image_id, art = cache.get(handle)
+                    if image_id:
+                        extra["icon"] = image_id
+                        if art:
+                            extra["art"] = art
+                if stop.is_set():
+                    break
+                if link:
+                    link.update(send, current, extended, extra, not changed, sampled_at=now)
+                    settle = now + 0.021 if changed and current[2] else None
+                else:
+                    send(*current, extended, **extra)
+                previous, refresh = key, now + 0.35
+            # Windows Event.wait can round a short interval up to an entire
+            # display period. Python's high-resolution sleep tracks movement.
+            time.sleep(0.007 if current[2] and settle else 0.012 if current[2] else 0.018)
+
+    def _capture_loop(self, stop, key, extended, separate_cursor) -> None:
         try:
             ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
         except Exception:
             pass
         _thread_dpi()
-        grabber = _Grabber()
-        chosen: Monitor | None = None
-        last_enum = 0.0
+        grabber = _Grabber(separate_cursor)
+        raw = None
+        last_format = None
+        chosen = None
+        last_enum = started = due = 0.
         try:
-            while self._alive:
-                if not self._need.wait(timeout=0.2):
+            while not stop.is_set():
+                if self._paused:
+                    stop.wait(0.025)
                     continue
-                self._need.clear()
-                if not self._alive or self._paused:
+                # Only throttle a genuinely static video source. Cursor sampling
+                # and video ACKs remain independent. Wake immediately on motion.
+                now = _clock()
+                idle = (raw is not None and raw.idle is True and now - self._cursor_changed_at > 0.5)
+                wait = (max(due, started + IDLE_INTERVAL) if idle else due) - now
+                if wait > 0:
+                    if idle:
+                        self._activity.clear()
+                        if _clock() - self._cursor_changed_at > 0.5 and not stop.is_set():
+                            self._activity.wait(wait)
+                    else:
+                        time.sleep(wait)
+                if stop.is_set():
+                    break
+                if self._paused:
                     continue
-                started = time.monotonic()
+                started = _clock()
+                # Sample independent of ACKs. Slow links need fewer speculative captures.
+                interval = min(0.065, max(FRAME_INTERVAL, self._send_s * 0.32))
+                due = _next_capture_at(due, started, interval)
                 try:
-                    if chosen is None or started - last_enum >= MONITOR_REFRESH:
-                        chosen = pick_monitor(_enum_monitors(), key)
+                    if extended or chosen is None or started - last_enum >= MONITOR_REFRESH:
+                        previous = chosen
+                        chosen = _capture_target(_enum_monitors(), key, extended)
+                        if stop.is_set():
+                            break
+                        self._target = chosen
+                        if previous and previous != chosen:
+                            grabber.close()
+                            if raw:
+                                raw.close()
+                                raw = None
                         last_enum = started
                         if chosen is not None:
                             self.title = chosen.label()
                     if chosen is None:
                         raise RuntimeError("显示器已断开")
                     preset = self._preset
-                    quality = preset.quality_small if self._send_s > 0.08 else preset.quality
-                    jpeg = grabber.grab(
-                        chosen,
-                        quality,
-                        max_jpeg=preset.max_jpeg,
-                        quality_small=preset.quality_small,
-                    )
-                    if self._alive and not self._paused and jpeg:
-                        self._put(jpeg)
-                        self.frames += 1
+                    fmt = self.video_format() if separate_cursor and self.video_format else 0
+                    if fmt and not self.blocked_codecs & (1 << fmt):
+                        try:
+                            if raw is None:
+                                from avc_stream import RawCapture
+                                grabber.close()
+                                raw = RawCapture()
+                            if fmt != last_format:
+                                raw.last = None
+                                last_format = fmt
+                            jpeg = raw.grab(chosen, preset)
+                            if jpeg:
+                                jpeg = (*jpeg, fmt)
+                        except Exception as exc:
+                            self.blocked_codecs = 14
+                            self.error = "视频采集失败，已回退 JPEG：" + str(exc)
+                            continue
+                    else:
+                        if raw:
+                            raw.close()
+                            raw = None
+                        quality = preset.quality_small if self._send_s > 0.105 else preset.quality
+                        jpeg = grabber.grab(chosen, quality, max_jpeg=preset.max_jpeg,
+                                            quality_small=preset.quality_small)
+                    with self._wake:
+                        if not stop.is_set() and not self._paused and jpeg:
+                            self._latest = jpeg, started
+                            self.frames += 1
+                            self._wake.notify()
                 except Exception as exc:
-                    self.error = str(exc)
+                    if not stop.is_set():
+                        self.error = str(exc)
                     grabber.close()
-                    time.sleep(0.4)
+                    stop.wait(0.4)
         finally:
+            if raw:
+                raw.close()
             grabber.close()
             try:
                 ole32.CoUninitialize()
             except Exception:
                 pass
 
-    def _send_loop(self) -> None:
-        # ponytail: grab only after the previous JPEG is ACKed, so a frame never
-        # sits in the slot aging by one USB RTT. Ceiling: JPEG encode/decode.
-        while self._alive:
-            if self._paused:
-                time.sleep(0.05)
-                continue
-            self._take()
-            self._new_frame.clear()
-            self._need.set()
-            self._new_frame.wait(timeout=0.8)
-            jpeg, _captured_at = self._take()
-            if not jpeg or not self._alive or self._paused:
-                continue
-            self._ack.clear()
-            t0 = time.monotonic()
+    def _window_full(self, now, encoded):
+        # Allow one more inter-coded frame during a short Wi-Fi ACK gap.
+        # At 57 Hz, three frame periods are ~53 ms. Never grow the window
+        # across a longer stall, on consistently slow links, or for JPEG.
+        pending = len(self._pending)
+        if pending != 2:
+            return pending > 2
+        return (not encoded or self._send_s >= .043
+                or now - min(self._pending.values()) > .052)
+
+    def _send_loop(self, stop, source=0) -> None:
+        last, last_at = None, 0.
+        encoder = None
+        while not stop.is_set():
+            with self._wake:
+                if stop.is_set():
+                    break
+                now = _clock()
+                for seq, sent in list(self._pending.items()):
+                    if now - sent > self._preset.ack_wait:
+                        del self._pending[seq]
+                        self._send_s = self._preset.ack_wait
+                if (self._paused or self._latest is None or
+                        self._window_full(now, isinstance(self._latest[0], tuple))):
+                    self._wake.wait(0.05)
+                    continue
+                jpeg, captured = self._latest
+                self._latest = None
+                encoded = isinstance(jpeg, tuple)
+                if now - captured > 0.15 or (not encoded and jpeg == last and now - last_at < KEEPALIVE):
+                    continue
+            seq = None
             try:
-                self._send_jpeg(jpeg)
+                if encoded:
+                    from avc_stream import Encoder
+                    frame, level, fmt = jpeg
+                    if self.blocked_codecs & (1 << fmt):
+                        continue
+                    if encoder is None or encoder.level != level or encoder.video_format != fmt:
+                        encoder = Encoder(level, fmt)
+                        # Hardware startup may outlast the ACK timeout. Encode
+                        # the newest available image as our first key frame.
+                        with self._wake:
+                            if stop.is_set() or self._paused or self._latest is not None:
+                                continue
+                    payload = encoder.encode(frame)
+                else:
+                    encoder = None
+                    payload = jpeg
+                # The sender is single-threaded. Reserve a window slot just
+                # before writing, so even an immediate ACK can find it, but
+                # never charge encoding time to the network.
+                with self._wake:
+                    if stop.is_set() or self._paused:
+                        encoder = None
+                        continue
+                    stream_mode = (fmt, level) if encoded else (0, self._preset.key)
+                    if self._delivery_mode != stream_mode:
+                        self._delivery.reset()
+                        self._delivery_mode = stream_mode
+                    self._seq = seq = (self._seq + 1) & 0xffff
+                    self._pending[seq] = sent = _clock()
+                flags = source | (fmt if encoded else 0)
+                success = (self._send_jpeg(payload, seq, flags) if flags
+                           else self._send_jpeg(payload, seq))
+                if success:
+                    last, last_at = None if encoded else jpeg, sent
+                    continue
             except Exception as exc:
-                self.error = str(exc)
-            if self._alive:
-                self._ack.wait(timeout=self._preset.ack_wait)
-            self._send_s = self._send_s * 0.65 + (time.monotonic() - t0) * 0.35
+                if not stop.is_set():
+                    if encoded:
+                        self.blocked_codecs |= 1 << fmt
+                        self.error = VIDEO_NAMES[fmt] + " 不可用，正在切换编码：" + str(exc)
+                    else:
+                        self.error = str(exc)
+            encoder = None
+            if seq is not None:
+                with self._wake:
+                    self._pending.pop(seq, None)
+            stop.wait(0.04)
 
 
 def _self_check() -> None:
-    sent: list[bytes] = []
-    sender = ScreenSender(lambda jpeg: sent.append(jpeg) or sender.note_ack())
-    sender._alive = True
+    sent = []
+    sender = ScreenSender(lambda jpeg, seq: sent.append((jpeg, seq)) or True)
+    stop = sender._stop = threading.Event()
+    thread = threading.Thread(target=sender._send_loop, args=(stop,), daemon=True)
+    thread.start()
 
-    def capture() -> None:
-        while sender._alive:
-            if not sender._need.wait(timeout=0.2):
-                continue
-            sender._need.clear()
-            if sender._alive:
-                sender._put(b"\xff\xd8" + b"x" * 30)
+    def submit(value):
+        with sender._wake:
+            sender._latest = bytes([value]), _clock()
+            sender._wake.notify()
 
-    cap = threading.Thread(target=capture, daemon=True)
-    send = threading.Thread(target=sender._send_loop, daemon=True)
-    cap.start()
-    send.start()
-    deadline = time.monotonic() + 1.0
-    while len(sent) < 3 and time.monotonic() < deadline:
-        time.sleep(0.01)
-    sender._alive = False
-    sender._need.set()
-    sender._new_frame.set()
-    sender._ack.set()
-    cap.join(timeout=1.0)
-    send.join(timeout=1.0)
-    assert len(sent) >= 3, len(sent)
+    def expect(count):
+        until = time.monotonic() + 0.2
+        while len(sent) < count and time.monotonic() < until:
+            time.sleep(.002)
+        assert len(sent) == count, sent
+
+    try:
+        submit(1)
+        expect(1)
+        submit(2)
+        expect(2)
+        submit(3)
+        submit(4)
+        sender.note_ack(99)
+        time.sleep(.02)
+        expect(2)
+        sender.note_ack(sent[0][1])
+        expect(3)
+        assert sent[-1][0] == bytes([4])
+        sender.note_ack(sent[1][1])
+        submit(4)
+        time.sleep(.02)
+        expect(3)
+    finally:
+        sender.stop()
+        thread.join(1)
+        assert not thread.is_alive()
 
 
 if __name__ == "__main__":
